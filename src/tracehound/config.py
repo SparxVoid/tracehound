@@ -12,6 +12,10 @@ Optional:
 - ``TRACEHOUND_JAR``           tla2tools.jar path (default: resolved by tlc.py)
 - ``TRACEHOUND_TLC_TIMEOUT``   TLC wall-clock limit in seconds (default: 300)
 - ``TRACEHOUND_LLM_TIMEOUT``   per-LLM-call timeout in seconds (default: 1800)
+- ``TRACEHOUND_MAX_TOKENS``    max_tokens sent with every LLM call (default: 4096)
+- ``TRACEHOUND_MODULE_TIME_LIMIT``  total wall-clock limit per module in
+  seconds (default: 1200 = 20 min); exceeding it makes the run report
+  "inconclusive", never a verdict
 
 Note: values are assembled via a dict and ``cls(**values)`` on purpose —
 credential-shaped assignment patterns (``api_key = *** are rewritten
@@ -28,6 +32,8 @@ from typing import Any, Mapping
 
 DEFAULT_TLC_TIMEOUT_S = 300.0
 DEFAULT_LLM_TIMEOUT_S = 1800.0
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_MODULE_TIME_LIMIT_S = 1200.0  # 20 minutes per module
 
 _REQUIRED = ("TRACEHOUND_BASE_URL", "TRACEHOUND_MODEL", "TRACEHOUND_API_KEY")
 
@@ -45,6 +51,8 @@ class Config:
     jar: Path | None = None
     tlc_timeout: float = DEFAULT_TLC_TIMEOUT_S
     llm_timeout: float = DEFAULT_LLM_TIMEOUT_S
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    module_time_limit: float = DEFAULT_MODULE_TIME_LIMIT_S
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "Config":
@@ -68,6 +76,18 @@ class Config:
                 raise ConfigError(f"{name} must be positive: {value}")
             return value
 
+        def _int(name: str, default: int) -> int:
+            raw = env.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                value = int(raw)
+            except ValueError:
+                raise ConfigError(f"{name} must be an integer: {raw!r}") from None
+            if value <= 0:
+                raise ConfigError(f"{name} must be positive: {value}")
+            return value
+
         jar_raw = env.get("TRACEHOUND_JAR", "").strip()
         values: dict[str, Any] = {
             "base_url": base_url,
@@ -77,5 +97,9 @@ class Config:
             "jar": Path(jar_raw) if jar_raw else None,
             "tlc_timeout": _float("TRACEHOUND_TLC_TIMEOUT", DEFAULT_TLC_TIMEOUT_S),
             "llm_timeout": _float("TRACEHOUND_LLM_TIMEOUT", DEFAULT_LLM_TIMEOUT_S),
+            "max_tokens": _int("TRACEHOUND_MAX_TOKENS", DEFAULT_MAX_TOKENS),
+            "module_time_limit": _float(
+                "TRACEHOUND_MODULE_TIME_LIMIT", DEFAULT_MODULE_TIME_LIMIT_S
+            ),
         }
         return cls(**values)

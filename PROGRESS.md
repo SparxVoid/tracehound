@@ -6,12 +6,13 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
-Current status (2026-12-27 13:50): milestones 1–7 implemented, four
+Current status (2026-12-27 16:45): milestones 1–7 implemented, four
 post-review fixes (André, 2026-12-27 morning), the precision fix
 (grounded invariants, observations, per-invariant TLC runs, completed-op
-guards — André, 2026-12-27 midday), and the vacuity/pitfalls/assumptions/
-merge fix (André, 2026-12-27 early afternoon); 113/113 tests green; the
-demo runs end to end with real TLC + real pytest. The only open item is the
+guards — André, 2026-12-27 midday), the vacuity/pitfalls/assumptions/merge
+fix (André, 2026-12-27 early afternoon), and the value-flow + LLM-discipline
+fix (André, 2026-12-27 afternoon); 121/121 tests green; the demo runs end
+to end with real TLC + real pytest. The only open item is the
 **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
 (André's choice, asked 01:17), so the LLM stages are verified against the
 in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
@@ -631,6 +632,92 @@ exercised end to end by real TLC in `test_vacuous_pass_is_inconclusive_
 and_fed_back` and `test_inconclusive_run_on_vacuous_spec`.
 
 README updated (non-vacuity paragraph + rules bullet).
+
+---
+
+## Value flow (pending sets) + LLM call discipline (André, 2026-12-27 ~16:00–16:45) — verified, 121/121 tests
+
+Two requirements: (1) if one method returns a value that another method
+accepts (e.g. an ack), the spec must only call the second with values
+actually returned earlier and still pending — model pending messages
+explicitly; a stale or delayed value stays pending until consumed. (2) LLM
+calls: set max_tokens, log duration and token count per call, do not retry
+an identical request after a timeout; cap total time per module (default
+20 min) and report "inconclusive" when exceeded. Constraint: nothing read
+or used outside the repo.
+
+### Fix 1 — value flow / explicit pending sets
+
+- The spec prompt now carries a **value-flow rule**: values returned by one
+  action and accepted by another must be modeled as an explicit pending set;
+  the accepting action is guarded by membership in that set and removes the
+  value when consumed; stale/delayed values stay pending until consumed.
+- Real-TLC regression (`test_ack_guarded_by_pending_set_passes_real_tlc`):
+  an `Ack(id)` guarded only by the id domain fires with a never-sent id →
+  spurious violation of `ack_only_for_sent == acked \subseteq sent`; with
+  the pending-set guard (`id \in pending`, consume via `pending \ {id}`)
+  the invariant holds and the check is non-vacuous (Send and Ack each
+  change state; sent/pending/acked are all written).
+- Pitfall found while building the fixture (real TLC parse error):
+  `\setminus` does not exist — TLA+ set difference is the infix operator
+  `\` (backslash space): `s \ t`. Added to the spec prompt and the
+  tla-tlc-model-checking skill reference.
+
+### Fix 2 — LLM call discipline
+
+- **max_tokens**: every request now carries it (client default 4096,
+  `TRACEHOUND_MAX_TOKENS` override) — previously only set when a caller
+  passed it explicitly.
+- **Logging**: every call logs duration + token counts via `tracehound.llm`
+  (info on success, warning on failure) and appends to `client.call_log`;
+  the pipeline persists it as `runs/<id>/llm_calls.jsonl` (purpose labels:
+  `model`, `verify:<name>`, `merge`, `spec`, `repro`). The mock server now
+  reports non-zero usage derived from request/response sizes so tests can
+  assert real numbers.
+- **No identical-request retry after timeout**: the timeout branch raises
+  immediately (previously it retried up to `max_retries`); stage feedback
+  loops still re-send *modified* requests (with the error fed back), which
+  is not an identical request.
+- **Module time budget**: `TRACEHOUND_MODULE_TIME_LIMIT` (default 1200 s =
+  20 min). The pipeline computes a monotonic deadline; the LLM client
+  raises `BudgetExceeded` (deliberately NOT an LLMError, so stage handlers
+  cannot swallow it) before hitting the endpoint, and the in-flight request
+  timeout shrinks to the remaining budget. The pipeline also checks the
+  deadline before TLC and before each pytest reproduction (those do not go
+  through the client). On exceed: the run stops, the stage is marked
+  `budget_exceeded`, and an **inconclusive** finding headlines the report —
+  never a verdict, never "NO VIOLATION FOUND". `inconclusive` now ranks
+  first in the summary order.
+
+### Regression tests (8 new, 113 → 121, all green)
+
+- `tests/test_llm_client.py` (+5): default max_tokens sent; timeout not
+  retried (exactly one request, call_log status `timeout`); duration +
+  token counts logged (caplog + call_log); `BudgetExceeded` raised without
+  hitting the endpoint and is not an LLMError; deadline caps the in-flight
+  request timeout.
+- `tests/test_pipeline_cli.py` (+1): module time limit exceeded →
+  `budget_exceeded` stage, inconclusive finding, INCONCLUSIVE report, empty
+  endpoint hit list, budget entry in llm_calls.jsonl. The confirmed-run
+  test now also asserts the full audit trail (purposes, durations,
+  non-zero tokens).
+- `tests/test_spec_stage.py` (+2): value-flow rule in the prompt; the
+  real-TLC pending-set regression above.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+121 passed in 102.26s (01:42)
+```
+
+The pending-set fixtures were verified against real TLC directly before
+being wired into the test (unguarded → violation with trace; guarded →
+pass, non-vacuous). The `\setminus` parse error is real TLC output
+(`Encountered "{" at line 15, column 44 and token "setminus"`).
+
+README updated (value-flow paragraph, config table additions, LLM-discipline
+rules bullet).
 
 ---
 

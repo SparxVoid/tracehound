@@ -64,6 +64,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        prompt_tokens = max(1, sum(len(m.get("content", "")) for m in body.get("messages", [])) // 4)
+        completion_tokens = max(1, len(response) // 4)
         payload = json.dumps(
             {
                 "id": "mock-chatcmpl",
@@ -76,7 +78,11 @@ class _Handler(BaseHTTPRequestHandler):
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
             }
         ).encode("utf-8")
         self.send_response(200)

@@ -73,6 +73,12 @@ fail validation. The spec stage lists the **environment assumptions**
 counterexample trace, and logically identical invariants are merged before
 modeling, so one property is never reported twice.
 
+Specs also model **value flow** explicitly: when one method returns a value
+that another accepts (e.g. an ack consuming a message id), the pending
+values are modeled as an explicit set — the accepting action only fires
+with values actually returned earlier and still pending, and a stale or
+delayed value stays pending until consumed.
+
 ## Scope
 
 - **In scope (v1):** Python modules with explicit state — small to medium
@@ -119,7 +125,11 @@ OpenAI-compatible endpoint via environment variables:
 
 Optional: `TRACEHOUND_JAVA` (java executable, default `java`),
 `TRACEHOUND_JAR` (tla2tools.jar path, default `tools/tla2tools.jar`
-relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300).
+relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300),
+`TRACEHOUND_LLM_TIMEOUT` (per-call seconds, default 1800),
+`TRACEHOUND_MAX_TOKENS` (sent with every LLM call, default 4096),
+`TRACEHOUND_MODULE_TIME_LIMIT` (total seconds per module, default 1200 =
+20 min; exceeding it reports *inconclusive*, never a verdict).
 
 ## Requirements
 
@@ -168,6 +178,10 @@ These are engineering rules for the tool and for its development log:
   otherwise it is reported as an *observation*, never confirmed.
 - A vacuous model check (an action never changes state, a variable never
   changes) is reported as *inconclusive*, never as "no violation".
+- Every LLM call sends `max_tokens` and logs its duration and token counts
+  (`runs/<id>/llm_calls.jsonl`); an identical request is never retried
+  after a timeout; the total time per module is capped (default 20 min) —
+  exceeding it reports *inconclusive*, never a verdict.
 - Keep each LLM call small and focused; persist intermediates; read
   PROGRESS.md before continuing after a restart.
 - After 3 distinct failed attempts at one problem, record it and move on to

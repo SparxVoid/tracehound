@@ -233,10 +233,11 @@ def _findings_section(record: RunRecord) -> str:
             lines.extend(_assumptions_lines(
                 getattr(record.spec_artifacts, "assumptions", None)
             ))
-        if f.get("vacuity_reasons"):
-            lines.append("Vacuity reasons (the check is inconclusive, not a verdict):")
+        reasons = f.get("vacuity_reasons") or f.get("reasons")
+        if reasons:
+            lines.append("Reasons (the run is inconclusive, not a verdict):")
             lines.append("")
-            for reason in f["vacuity_reasons"]:
+            for reason in reasons:
                 lines.append(f"- {reason}")
             lines.append("")
     return "\n".join(lines)
@@ -299,13 +300,13 @@ def render_report(record: RunRecord) -> str:
     elif kind == "none":
         sections.append("TLC model-checked the spec and found no violation of the modeled invariants.")
     elif kind == "inconclusive":
+        reasons = finding.get("reasons") or finding.get("vacuity_reasons") or []
         sections.append(
-            "The model check was **inconclusive**: TLC did not complete a "
-            "non-vacuous check (an action never changed state, or a variable "
-            "never changes), so no verdict on the invariants is valid. This is "
-            "never reported as \"no violation\". Reasons:"
+            "The analysis was **inconclusive**: no valid verdict on the "
+            "invariants could be produced. This is never reported as \"no "
+            "violation\". Reasons:"
         )
-        for reason in finding.get("vacuity_reasons", []) or []:
+        for reason in reasons:
             sections.append(f"- {reason}")
     elif kind == "error":
         sections.append(

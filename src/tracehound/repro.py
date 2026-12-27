@@ -213,7 +213,7 @@ def build_repro_test(
     ]
     problems: list[str] = []
     for attempt in range(1, max_attempts + 1):
-        reply = client.chat(messages, temperature=0.0)
+        reply = client.chat(messages, temperature=0.0, purpose="repro")
         try:
             payload = extract_json(reply)
         except LLMError as exc:

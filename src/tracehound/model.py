@@ -302,7 +302,7 @@ def build_model(
     last_reply: str | None = None
     problems: list[str] = []
     for attempt in range(1, max_attempts + 1):
-        reply = client.chat(messages, temperature=0.0)
+        reply = client.chat(messages, temperature=0.0, purpose="model")
         last_reply = reply
         try:
             parsed = extract_json(reply)
@@ -406,7 +406,7 @@ def _semantic_merge(
         {"role": "user", "content": _MERGE_USER.format(listing=listing)},
     ]
     try:
-        reply = client.chat(messages, temperature=0.0)
+        reply = client.chat(messages, temperature=0.0, purpose="merge")
         payload = extract_json(reply)
     except (LLMError, ValueError):
         return invariants, merged
@@ -603,7 +603,7 @@ def _verify_one(
         {"role": "user", "content": _VERIFY_USER.format(name=inv.name, description=inv.description, quoted=quoted)},
     ]
     try:
-        reply = client.chat(messages, temperature=0.0)
+        reply = client.chat(messages, temperature=0.0, purpose=f"verify:{inv.name}")
         payload = extract_json(reply)
     except (LLMError, ValueError) as exc:
         return InvariantCheck(

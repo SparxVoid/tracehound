@@ -13,6 +13,9 @@ from pathlib import Path
 import pytest
 
 from tracehound.cli import main
+from tracehound.config import Config
+from tracehound.pipeline import run_pipeline
+from tracehound.report import render_report
 from mock_llm import MockLLMServer
 
 # Fixture sources carry their requirement in a module docstring: invariants
@@ -153,6 +156,17 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
     assert "CONFIRMED" in report
     assert "success_bound" in report
     assert "Counterexample trace" in report
+    # per-call LLM audit trail: purpose labels, durations and token counts
+    calls = [
+        json.loads(line)
+        for line in (run_dir / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    purposes = {c["purpose"] for c in calls}
+    assert {"model", "verify:success_bound", "spec", "repro"} <= purposes
+    assert all(c["status"] == "ok" for c in calls)
+    assert all(c["duration_s"] >= 0.0 for c in calls)
+    assert all(c["total_tokens"] > 0 for c in calls)
 
 
 def test_model_stage_failure_still_writes_report(tmp_path, monkeypatch):
@@ -519,6 +533,38 @@ def test_inconclusive_run_on_vacuous_spec(tmp_path, monkeypatch):
     assert "NO VIOLATION FOUND" not in report
     assert "never changed state" in report
     assert "no action ever writes" in report
+
+
+# --- regression (LLM discipline): total module time budget -------------------
+
+
+def test_module_time_limit_exceeded_is_inconclusive(tmp_path, monkeypatch):
+    """Exceeding the total module time limit stops the run and reports
+    INCONCLUSIVE — never a verdict, never 'NO VIOLATION FOUND'."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    # The limit is 0 s: the very first LLM call trips the budget, so the
+    # scripted responses are never consumed.
+    with MockLLMServer(responses=[json.dumps(MODEL_JSON)] * 10) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        config = Config.from_env()
+        record = run_pipeline(source, config, runs_dir=runs_dir, module_time_limit_s=0.0)
+    assert record.finding["kind"] == "inconclusive"
+    assert record.stages["model"]["status"] == "budget_exceeded"
+    assert record.error == ""  # inconclusive is not a stage error
+    # The CLI renders the report from the record; render it the same way.
+    report = render_report(record)
+    assert "INCONCLUSIVE" in report
+    assert "module time limit" in report
+    assert "NO VIOLATION FOUND" not in report
+    assert srv.requests == []  # the endpoint was never hit
+    # the budget stop is recorded in the per-call audit trail
+    calls = [
+        json.loads(line)
+        for line in (record.run_dir / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert calls and calls[-1]["status"] == "budget"
 
 
 # --- regression (fix 4): LLM timeouts reported cleanly -----------------------

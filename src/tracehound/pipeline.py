@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .llm import LLMError, LLMClient
+from .llm import BudgetExceeded, LLMError, LLMClient
 from .model import (
     ModelValidationError,
     StateModel,
@@ -69,13 +69,16 @@ class RunRecord:
         }
 
 
-def _client_for(config: Config) -> LLMClient:
+def _client_for(config: Config, deadline: float | None = None) -> LLMClient:
     kwargs: dict[str, Any] = {
         "base_url": config.base_url,
         "model": config.model,
         "api_key": config.api_key,
         "timeout": config.llm_timeout,
+        "max_tokens": config.max_tokens,
     }
+    if deadline is not None:
+        kwargs["deadline"] = deadline
     return LLMClient(**kwargs)
 
 
@@ -93,7 +96,9 @@ def _invariant_info(model: StateModel | None, name: str) -> tuple[str, str]:
     return name, f"TLA+ invariant {name} from the generated spec"
 
 
-_SUMMARY_ORDER = ("confirmed", "unconfirmed", "observation", "error", "inconclusive", "none")
+# "inconclusive" headlines the summary: a run that could not produce a valid
+# verdict (vacuous check or exceeded time budget) outranks every other kind.
+_SUMMARY_ORDER = ("inconclusive", "confirmed", "unconfirmed", "observation", "error", "none")
 
 
 def _summary_finding(findings: list[dict]) -> dict:
@@ -113,11 +118,16 @@ def run_pipeline(
     java: str | None = None,
     jar: str | Path | None = None,
     module_name: str = "Model",
+    module_time_limit_s: float | None = None,
 ) -> RunRecord:
     """Run the full tracehound pipeline; always returns a RunRecord.
 
     Stage failures are recorded, not raised: the caller always gets a run
     directory with a report that states what happened.
+
+    ``module_time_limit_s`` caps the total wall-clock time for this module
+    (default: ``config.module_time_limit``, 20 minutes). Exceeding it
+    stops the run and reports an *inconclusive* finding — never a verdict.
     """
     source_path = Path(source_path).resolve()
     run_id = new_run_id()
@@ -133,7 +143,29 @@ def run_pipeline(
     # Keep a byte-identical copy of the input for the record.
     shutil.copy2(source_path, run_dir / "input.py")
 
-    client = _client_for(config)
+    limit = config.module_time_limit if module_time_limit_s is None else module_time_limit_s
+    deadline = time.monotonic() + limit
+    client = _client_for(config, deadline=deadline)
+
+    def _budget_stop(stage: dict[str, Any]) -> RunRecord:
+        """The total module time limit was exceeded: inconclusive, never a
+        verdict. Partial findings (if any) are kept; the inconclusive
+        finding headlines the summary."""
+        stage.update(status="budget_exceeded")
+        finding = {
+            "kind": "inconclusive",
+            "invariant": None,
+            "description": (
+                f"The run exceeded the total module time limit ({limit:g} s); "
+                "the analysis is inconclusive — this is not a verdict on the "
+                "invariants."
+            ),
+            "reasons": [f"total module time limit of {limit:g} s exceeded"],
+        }
+        record.findings = list(record.findings) + [finding]
+        record.finding = _summary_finding(record.findings)
+        _finish(record, client)
+        return record
 
     # --- Stage 1: model ---------------------------------------------------
     stage: dict[str, Any] = {"status": "failed"}
@@ -172,15 +204,20 @@ def run_pipeline(
             merged_invariants=model.merged,
             verification={c.name: c.to_dict() for c in checks},
         )
+    except BudgetExceeded:
+        return _budget_stop(stage)
     except (ModelValidationError, LLMError) as exc:
         stage.update(problems=getattr(exc, "problems", [str(exc)]))
         record.error = f"model stage failed: {exc}"
-        _finish(record)
+        _finish(record, client)
         return record
 
     # --- Stage 2: spec ----------------------------------------------------
     stage = {"status": "failed"}
     record.stages[STAGE_SPEC] = stage
+    # TLC runs do not go through the LLM client, so check the budget here.
+    if time.monotonic() > deadline:
+        return _budget_stop(stage)
     try:
         artifacts = build_spec(
             client,
@@ -208,10 +245,12 @@ def run_pipeline(
             stage_update["vacuous"] = True
             stage_update["vacuity_reasons"] = artifacts.vacuity_reasons
         stage.update(stage_update)
+    except BudgetExceeded:
+        return _budget_stop(stage)
     except (SpecValidationError, LLMError) as exc:
         stage.update(problems=getattr(exc, "problems", [str(exc)]))
         record.error = f"spec stage failed: {exc}"
-        _finish(record)
+        _finish(record, client)
         return record
 
     # --- Stage 3: findings (one per violated invariant) ----------------------
@@ -228,10 +267,16 @@ def run_pipeline(
         checks_by_name.setdefault(re.sub(r"\W", "_", check.name), check)
     findings: list[dict[str, Any]] = []
     repro_statuses: list[str] = []
+    # Assign early so a budget stop mid-loop keeps the partial findings.
+    record.findings = findings
     for v in violations:
         inv_name, inv_desc = _invariant_info(record.model, v["name"] or "")
         check = checks_by_name.get(v["name"] or "") or checks_by_name.get(v.get("invariant") or "")
         if check is not None and check.grounded:
+            # pytest runs do not go through the LLM client, so check the
+            # budget before each reproduction.
+            if time.monotonic() > deadline:
+                return _budget_stop(stage)
             repro_dir = run_dir / "repro" / re.sub(r"\W", "_", inv_name)
             repro_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -269,6 +314,8 @@ def run_pipeline(
                         "problems": result.problems,
                     },
                 })
+            except BudgetExceeded:
+                return _budget_stop(stage)
             except (ReproError, LLMError) as exc:
                 repro_statuses.append("error")
                 findings.append({
@@ -322,7 +369,7 @@ def run_pipeline(
     record.findings = findings
     record.finding = _summary_finding(findings)
 
-    _finish(record)
+    _finish(record, client)
     return record
 
 
@@ -333,8 +380,14 @@ def _TraceStateLike(d: dict) -> Any:
     return TraceState(number=d["number"], description=d["description"], vars=dict(d["vars"]))
 
 
-def _finish(record: RunRecord) -> None:
+def _finish(record: RunRecord, client: LLMClient | None = None) -> None:
     record.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    if client is not None:
+        # Per-call LLM audit trail: purpose, duration, token counts, status.
+        lines = [json.dumps(entry) for entry in client.call_log]
+        (record.run_dir / "llm_calls.jsonl").write_text(
+            "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
+        )
     (record.run_dir / "pipeline.json").write_text(
         json.dumps(record.to_dict(), indent=2), encoding="utf-8"
     )

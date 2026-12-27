@@ -447,3 +447,106 @@ def test_prompt_contains_tla_pitfall_and_environment_rules():
     assert "!.m" in system
     assert "Environment events" in system
     assert "assumptions" in system
+
+
+# --- regression (fix 1): value flow / explicit pending set -------------------
+
+
+def test_prompt_contains_value_flow_pending_rule():
+    """The spec prompt requires explicit pending-set modeling for values
+    that flow between methods (e.g. an ack consuming a previously returned
+    message id): only values actually returned earlier and still pending
+    may be accepted; stale/delayed values stay pending until consumed."""
+    with MockLLMServer(responses=[_reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "Value flow between methods" in system
+    assert "actually returned" in system
+    assert "still pending" in system
+    assert "stays" in system and "pending until consumed" in system
+
+
+PENDING_MODEL = StateModel(
+    states=[ModelItem("state", "pending", "Messages sent but not yet acknowledged.", [Citation(1, 1)])],
+    events=[
+        ModelItem("event", "send", "Sends a message id.", [Citation(2, 2)]),
+        ModelItem("event", "ack", "Acknowledges a message id.", [Citation(3, 3)]),
+    ],
+    invariants=[
+        ModelItem(
+            "invariant",
+            "ack_only_for_sent",
+            "an ack only acknowledges a message that was sent and is still pending",
+            [Citation(4, 4)],
+        ),
+    ],
+    notes="",
+)
+
+# An ack guarded only by the id domain can fire with a message id that was
+# never sent — a spurious violation of ack_only_for_sent.
+UNGUARDED_ACK_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE sent, pending, acked
+MsgIds == 1 .. 2
+Init == /\\ sent = {}
+        /\\ pending = {}
+        /\\ acked = {}
+Send(id) == /\\ id \\in MsgIds
+            /\\ id \\notin pending
+            /\\ sent' = sent \\cup {id}
+            /\\ pending' = pending \\cup {id}
+            /\\ UNCHANGED acked
+Ack(id) == /\\ id \\in MsgIds
+           /\\ acked' = acked \\cup {id}
+           /\\ UNCHANGED <<sent, pending>>
+Next == \\E id \\in MsgIds : (Send(id) \\/ Ack(id))
+Spec == Init /\\ [][Next]_<<sent, pending, acked>>
+ack_only_for_sent == acked \\subseteq sent
+====
+"""
+
+# The pending set is modeled explicitly: ack fires only for a message that
+# was actually returned earlier (in pending) and is still pending; consuming
+# it removes it. A stale/delayed value stays pending until consumed.
+PENDING_ACK_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE sent, pending, acked
+MsgIds == 1 .. 2
+Init == /\\ sent = {}
+        /\\ pending = {}
+        /\\ acked = {}
+Send(id) == /\\ id \\in MsgIds
+            /\\ id \\notin pending
+            /\\ sent' = sent \\cup {id}
+            /\\ pending' = pending \\cup {id}
+            /\\ UNCHANGED acked
+Ack(id) == /\\ id \\in pending
+           /\\ acked' = acked \\cup {id}
+           /\\ pending' = pending \\ {id}
+           /\\ UNCHANGED sent
+Next == \\E id \\in MsgIds : (Send(id) \\/ Ack(id))
+Spec == Init /\\ [][Next]_<<sent, pending, acked>>
+ack_only_for_sent == acked \\subseteq sent
+====
+"""
+
+PENDING_CFG = "SPECIFICATION Spec\nINVARIANT ack_only_for_sent\n"
+
+
+def test_ack_guarded_by_pending_set_passes_real_tlc():
+    """Regression (fix 1, real TLC): an accepting action guarded only by
+    the id domain fires with a value that was never returned — spurious
+    violation. Guarded by the explicit pending set, the invariant holds and
+    the check is non-vacuous (every action changes state, every variable is
+    written)."""
+    with MockLLMServer(responses=[_reply(UNGUARDED_ACK_TLA, PENDING_CFG)]) as srv:
+        unguarded = build_spec(_client(srv.base_url), PENDING_MODEL, jar=JAR)
+    assert unguarded.tlc_status == "violation"
+    with MockLLMServer(responses=[_reply(PENDING_ACK_TLA, PENDING_CFG)]) as srv:
+        pending = build_spec(_client(srv.base_url), PENDING_MODEL, jar=JAR)
+    assert pending.tlc_status == "pass"
+    assert pending.vacuous is False
+    assert pending.vacuity_reasons == []

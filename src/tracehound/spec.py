@@ -89,12 +89,23 @@ Hard rules:
   "[x \\in (DOMAIN f) \\cup {k} |-> IF x = k THEN v ELSE f[x]]".
 - Record field access is "r.m". "!.m" (bang-dot) means field "m" and is only
   valid inside an EXCEPT update; "r!.m" outside EXCEPT does not parse.
+- Set difference is the infix operator "\\" (backslash space): "s \\ t".
+  "\\setminus" does not exist (parse error). Union is "\\cup", membership is
+  "\\in" / "\\notin", subset is "\\subseteq".
 - Environment events (acks, replies, timeouts, external input) need explicit
   preconditions on what caused them: an action modeling an environment event
   may fire only when its cause is present in the state (e.g. an ack only for
   a message that was sent and not yet acked; a timeout only after the
   modeled waiting condition). List every such precondition in the
   "assumptions" array — the report prints them next to each trace.
+- Value flow between methods: when one action returns a value that another
+  action accepts (e.g. send() returns a message id that ack(id) consumes),
+  model the pending values explicitly as a set (e.g. Pending). The
+  accepting action may fire only with a value that was actually returned
+  earlier and is still pending: guard it by membership in the pending set
+  and remove the value when it is consumed. A stale or delayed value stays
+  pending until consumed — never let an accepting action fire with a value
+  that was never returned.
 - TLC runs with coverage statistics: a "pass" only counts when every action
   can fire and change state and every variable changes somewhere. Do not
   model actions that can never change state, and do not declare a VARIABLE
@@ -433,7 +444,7 @@ def build_spec(
     last_results: list[dict] = []
 
     for attempt in range(1, max_attempts + 1):
-        reply = client.chat(messages, temperature=0.0)
+        reply = client.chat(messages, temperature=0.0, purpose="spec")
         try:
             payload = extract_json(reply)
         except LLMError as exc:
