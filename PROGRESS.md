@@ -164,4 +164,83 @@ post-write verification (grep/parse/pytest) of every touched file.
 
 ---
 
+## Milestone 4 — LLM step: model -> TLA+ spec with TLC feedback — implemented, mock-verified, 2026-12-27 02:10
+
+(PROGRESS entry logged with the milestone-5 commit; code/tests committed
+first at `acbb66d`.)
+
+### What was built
+
+- `src/tracehound/spec.py`: `build_spec()` — the model JSON goes to the LLM
+  with hard rules (exact module header, finite state space via
+  operator-defined bounds, no CONSTANTS/THEOREM, invariant via cfg); each
+  candidate is checked with the REAL TLC in a temp workdir; `pass` or
+  `violation` ends the loop successfully; TLC `error` output and `timeout`
+  ("state space unbounded — add bounds") are fed back with the previous
+  reply, max 5 attempts (`SpecValidationError` otherwise). Structural
+  validation (module header, `====`, cfg SPECIFICATION) happens before TLC
+  runs. Invariants are never dropped or weakened to pass — the prompt says
+  so explicitly and the loop only fixes spec bugs.
+- `tests/test_spec_stage.py` (9 tests): happy path, violation ends loop,
+  TLC semantic error fed back and fixed, timeout fed back as unbounded
+  state space, wrong module name rejected without a TLC run, cfg missing
+  SPECIFICATION, 5-attempt exhaustion, non-JSON retry, artifacts
+  round-trip. Every "valid spec" in these tests is verified by real TLC.
+
+### Test evidence
+
+```
+$ .venv/Scripts/python.exe -m pytest tests/test_spec_stage.py
+============================== 9 passed in 18.42s ==============================
+$ .venv/Scripts/python.exe -m pytest tests/
+============================= 53 passed in 31.22s ==============================
+```
+
+One genuine bug found by the tests during development: the system prompt
+template contained a literal JSON example whose braces broke `str.format()`
+(`KeyError: ' "tla"'`); fixed by using `.replace()` for all template
+substitution.
+
+---
+
+## Milestone 5 — LLM step: counterexample trace -> reproduction pytest — implemented, mock-verified, 2026-12-27 02:20
+
+### What was built
+
+- `src/tracehound/repro.py`:
+  - `build_repro_test()` — LLM writes ONE pytest function driving the real
+    module through the trace's event sequence; the test must import the
+    module by name, reset module state, and end with the distinctive
+    failure `raise AssertionError("INVARIANT VIOLATED: <name> - <desc>, ...")`.
+    Validation (def test_ present, import present, marker present, compiles)
+    with feedback, max 3 attempts.
+  - `run_repro_test()` — executes the test with real pytest in an isolated
+    workdir; the ORIGINAL source directory goes on PYTHONPATH (no copies,
+    original bytes never touched — asserted by a test).
+  - `reproduce()` — applies the task's confirmation rule: **confirmed** only
+    if pytest exits non-zero AND a failure line (`E ...`) carries the
+    invariant marker. Test passes → unconfirmed. Fails for another reason
+    (import error, exception, different assert) → unconfirmed, explicitly.
+- `tests/test_repro_stage.py` (9 tests): confirmed on buggy module,
+  unconfirmed when the test passes on fixed code, unconfirmed when the
+  failure is for another reason (AttributeError), validation feedback,
+  exhaustion → status "error", marker detection only on failure lines,
+  original-source-not-modified check, attempts bookkeeping.
+
+### Test evidence
+
+```
+$ .venv/Scripts/python.exe -m pytest tests/test_repro_stage.py
+============================== 9 passed in 2.23s ===============================
+$ .venv/Scripts/python.exe -m pytest tests/
+============================= 62 passed in 33.34s ==============================
+```
+
+62/62. The buggy/fixed fixture modules in these tests are real Python with
+a real off-by-one retry bound; the confirmation behavior was observed with
+real pytest runs, not simulated.
+
+---
+
+
 
