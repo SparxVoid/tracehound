@@ -9,9 +9,6 @@ generates a pytest that reproduces the counterexample against the *real*
 Python code. The result is a report that states exactly what was checked,
 what was found, and whether the finding is confirmed.
 
-Inspired by [specular-org/Specular](https://github.com/specular-org/Specular).
-No code was copied from it; the pipeline design here is tracehound's own.
-
 ## Pipeline
 
 ```
