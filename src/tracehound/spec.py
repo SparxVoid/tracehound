@@ -8,6 +8,14 @@ TLC's output, up to ``max_attempts`` (5 by default). A spec that TLC accepts
 
 Invariants are never dropped or weakened to make a run pass: the loop only
 fixes genuine spec bugs (syntax, semantics, bounding).
+
+Vacuity (fix 2026-12-27): every TLC run uses ``-coverage``. A passing run
+only counts when TLC shows every action can fire and change state and every
+variable changes somewhere; otherwise the run is fed back, and a spec that
+never becomes non-vacuous is reported as **inconclusive** — never as "no
+violation". The reply also carries ``assumptions``: the explicit
+preconditions on environment events (acks, replies, timeouts), which the
+report lists next to each counterexample trace.
 """
 
 from __future__ import annotations
@@ -35,7 +43,8 @@ into a TLA+ specification that TLC can model-check.
 
 Return ONLY a JSON object (no prose, no markdown fences) with exactly:
 
-{ "tla": <complete TLA+ module as one string>, "cfg": <TLC config as one string> }
+{ "tla": <complete TLA+ module as one string>, "cfg": <TLC config as one string>,
+  "assumptions": [<one string per environment-event precondition>, ...] }
 
 Hard rules:
 - The module header must be exactly: {header}
@@ -54,6 +63,9 @@ Hard rules:
   into several actions, guard such an invariant so it applies only once the
   operation has completed or the system is quiescent (e.g.
   "phase = \"idle\" => property"), never on in-flight intermediate states.
+- An invariant may not quantify over a set that is always empty (e.g.
+  "\\A m \\in {} : ..."): such an invariant is vacuously true and fails
+  validation. Quantify only over sets the model can actually populate.
 - The cfg string must contain "SPECIFICATION Spec" and exactly one
   "INVARIANT <name>" line per invariant operator defined in the tla.
 - The state space MUST be finite: bound every counter, queue and set with
@@ -66,6 +78,28 @@ Hard rules:
   itself. Use CHOOSE/LET/SubSeq/SelectSeq or a helper relation instead.
 - EVERY action must define (frame) EVERY variable: if an action does not
   change a variable, write "x' = x" or "UNCHANGED x" for it explicitly.
+- EXCEPT updates an EXISTING key or field only — it cannot add keys to a
+  function or fields to a record. The form that parses is
+  "[f EXCEPT ![k] = v]" (the brackets wrap the whole expression;
+  "f [EXCEPT ...]" does not parse). EXCEPT with a new key fails at runtime
+  ("... argument k, which is not in the domain of the function"), and
+  "!.m" inside EXCEPT selects field "m" of the record — a field the record
+  does not have fails ("Attempted to select nonexistent field"). To ADD a
+  key or field, build the updated function/record with a constructor:
+  "[x \\in (DOMAIN f) \\cup {k} |-> IF x = k THEN v ELSE f[x]]".
+- Record field access is "r.m". "!.m" (bang-dot) means field "m" and is only
+  valid inside an EXCEPT update; "r!.m" outside EXCEPT does not parse.
+- Environment events (acks, replies, timeouts, external input) need explicit
+  preconditions on what caused them: an action modeling an environment event
+  may fire only when its cause is present in the state (e.g. an ack only for
+  a message that was sent and not yet acked; a timeout only after the
+  modeled waiting condition). List every such precondition in the
+  "assumptions" array — the report prints them next to each trace.
+- TLC runs with coverage statistics: a "pass" only counts when every action
+  can fire and change state and every variable changes somewhere. Do not
+  model actions that can never change state, and do not declare a VARIABLE
+  that no action ever writes (use an operator constant instead). A spec
+  that violates this is reported as inconclusive, never as "no violation".
 - Do not use THEOREM (no SMT solver is configured); invariants go through the cfg.
 - Keep the model small and faithful: do not add behavior absent from the model.
 """
@@ -107,15 +141,25 @@ class SpecArtifacts:
     tla: str
     cfg: str
     attempts: int
-    tlc_status: str | None = None  # "pass" | "violation" | ...
+    tlc_status: str | None = None  # "pass" | "violation" | "inconclusive" | ...
     tlc_exit_code: int | None = None
     tlc_invariant: str | None = None
     tlc_output: str = ""
     tlc_trace: list[dict] = field(default_factory=list)
     # One TLC run per invariant (fix: a single combined run lets the first
     # violation hide the others). Each entry: {"name", "status",
-    # "exit_code", "invariant", "trace", "output"}.
+    # "exit_code", "invariant", "trace", "output", "vacuous", "vacuity",
+    # "coverage"}.
     invariant_results: list[dict] = field(default_factory=list)
+    # Explicit preconditions on environment events (acks, replies,
+    # timeouts) from the spec reply; the report lists them next to each
+    # trace.
+    assumptions: list[str] = field(default_factory=list)
+    # True when the check could not produce a valid verdict because of
+    # vacuity (an action never changes state / a variable never changes):
+    # the run must be reported as inconclusive, never as "no violation".
+    vacuous: bool = False
+    vacuity_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -128,6 +172,9 @@ class SpecArtifacts:
             "tlc_invariant": self.tlc_invariant,
             "tlc_trace": [dict(s) for s in self.tlc_trace],
             "tlc_errors_preview": self.tlc_output[:500],
+            "assumptions": list(self.assumptions),
+            "vacuous": self.vacuous,
+            "vacuity_reasons": list(self.vacuity_reasons),
             "invariant_results": [
                 {
                     "name": r["name"],
@@ -136,6 +183,8 @@ class SpecArtifacts:
                     "invariant": r["invariant"],
                     "trace": [dict(s) for s in r["trace"]],
                     "output_preview": r["output"][:500],
+                    "vacuous": r.get("vacuous", False),
+                    "vacuity": list(r.get("vacuity", [])),
                 }
                 for r in self.invariant_results
             ],
@@ -194,6 +243,60 @@ def _validate_invariants(tla: str, cfg_lines: list[str], invariant_names: list[s
     return problems, defined
 
 
+def _validate_assumptions(payload: object) -> list[str]:
+    """The reply must carry 'assumptions' (a list of non-empty strings):
+    the explicit preconditions on environment events. An empty list is the
+    honest answer when the model has no environment events."""
+    if not isinstance(payload, dict):
+        return []
+    if "assumptions" not in payload:
+        return [
+            "reply must include 'assumptions': a list of strings — one per "
+            "environment-event precondition (empty list when there are none)"
+        ]
+    assumptions = payload["assumptions"]
+    if not isinstance(assumptions, list):
+        return ["'assumptions' must be a list of strings"]
+    problems = []
+    for i, item in enumerate(assumptions):
+        if not isinstance(item, str) or not item.strip():
+            problems.append(f"'assumptions'[{i}] must be a non-empty string")
+    return problems
+
+
+# \A / \E / \AA / \EE quantifying over a literal empty set: vacuously true.
+_EMPTY_SET_QUANT_RE = re.compile(r"\\[AE][AE]?\s+\w+\s+\\in\s+\{\s*\}")
+
+
+def _invariant_body(tla: str, name: str) -> str | None:
+    """Text of the ``name == ...`` operator definition (up to the next
+    top-level definition or the module end). Heuristic: generated specs are
+    flat; a nested LET definition would truncate the body."""
+    for candidate in (name, re.sub(r"\W", "_", name)):
+        m = re.search(
+            rf"^{re.escape(candidate)}\s*==(.*?)(?=^\w+\s*==|^====|\Z)", tla, re.M | re.S
+        )
+        if m:
+            return m.group(1)
+    return None
+
+
+def _empty_set_invariant_problems(tla: str, invariant_names: list[str]) -> list[str]:
+    """Invariants quantifying over an always-empty (literal) set are
+    vacuously true and must fail validation."""
+    problems: list[str] = []
+    if not tla:
+        return problems
+    for name in invariant_names:
+        body = _invariant_body(tla, name)
+        if body and _EMPTY_SET_QUANT_RE.search(body):
+            problems.append(
+                f"invariant '{name}' quantifies over the empty set {{}} — it is "
+                "vacuously true; quantify only over a set the model can populate"
+            )
+    return problems
+
+
 def _validate_structure(
     payload: object, module_name: str, invariant_names: list[str]
 ) -> tuple[list[str], list[str]]:
@@ -205,7 +308,81 @@ def _validate_structure(
         return problems, []
     cfg_lines = [ln.strip() for ln in cfg.splitlines()]
     inv_problems, defined = _validate_invariants(tla, cfg_lines, invariant_names)
-    return problems + inv_problems, defined
+    problems = problems + inv_problems
+    problems = problems + _validate_assumptions(payload)
+    problems = problems + _empty_set_invariant_problems(tla, invariant_names)
+    return problems, defined
+
+
+# --- vacuity ------------------------------------------------------------------
+#
+# A TLC "pass" is only valid when the explored state space shows that every
+# action can fire and change state and every variable changes somewhere.
+# Action coverage comes from TLC's -coverage statistics (first number = how
+# often the action changed state; verified: a FALSE-guarded action shows
+# 0:0). The variable statistic is NOT a reliable change counter at the 0/1
+# boundary (TLC prints 1 both for "never changed" and "changed once" — see
+# PROGRESS.md), so "every variable changes somewhere" is checked
+# structurally: every declared VARIABLE must be written (primed) by some
+# action, not merely UNCHANGED.
+
+_VARIABLE_DECL_RE = re.compile(r"^VARIABLES?\s+(.+)$", re.M)
+
+
+def _declared_variables(tla: str) -> set[str]:
+    declared: set[str] = set()
+    for m in _VARIABLE_DECL_RE.finditer(tla):
+        for part in m.group(1).split(","):
+            name = part.strip()
+            if name:
+                declared.add(name)
+    return declared
+
+
+def _written_variables(tla: str) -> set[str]:
+    """Variables assigned a next-state value (``v' =`` / ``v' \\in``, or a
+    tuple prime ``<<..., v, ...>>' =``). UNCHANGED and Init do not count."""
+    written: set[str] = set()
+    for v in _declared_variables(tla):
+        esc = re.escape(v)
+        if re.search(rf"\b{esc}'\s*(?:=|\\in)", tla):
+            written.add(v)
+        elif re.search(rf"<<[^>]*\b{esc}\b[^>]*>>\s*'\s*(?:=|\\in)", tla):
+            written.add(v)
+    return written
+
+
+def _vacuity_problems(result: TlcResult, tla: str) -> list[str]:
+    """Why a passing TLC run may be vacuous; empty list = non-vacuous pass.
+    Only evaluated for status "pass" (a violation is a verdict; errors feed
+    back through their own path)."""
+    if result.status != "pass":
+        return []
+    problems: list[str] = []
+    coverage = result.coverage
+    if coverage is None:
+        return [
+            "TLC pass without coverage statistics — non-vacuity cannot be "
+            "verified; the run must not be reported as 'no violation'"
+        ]
+    for name, (changed, _evaluated) in sorted(coverage.get("actions", {}).items()):
+        if name == "Init":
+            continue
+        if changed < 1:
+            problems.append(
+                f"action '{name}' never changed state in the explored state "
+                "space (coverage 0) — every action must be able to fire and "
+                "change state"
+            )
+    never_written = _declared_variables(tla) - _written_variables(tla)
+    for v in sorted(never_written):
+        problems.append(
+            f"variable '{v}' is declared but no action ever writes it (only "
+            "Init/UNCHANGED) — every variable must change somewhere; let some "
+            "action assign its next-state value, or model it as an operator "
+            "constant instead of a VARIABLE"
+        )
+    return problems
 
 
 def _feedback_text(result: TlcResult) -> str:
@@ -233,9 +410,12 @@ def build_spec(
     """Run the spec stage: validated model in, TLC-checkable spec out.
 
     Each attempt writes the candidate spec to a temporary workdir and runs
-    the real TLC. ``pass``/``violation`` end the loop successfully; ``error``
-    and ``timeout`` are fed back with TLC's output. Raises
-    ``SpecValidationError`` after ``max_attempts`` failed attempts.
+    the real TLC (with coverage statistics). ``pass`` (non-vacuous) and
+    ``violation`` end the loop successfully; ``error`` and ``timeout`` are
+    fed back with TLC's output; a vacuous ``pass`` is fed back with the
+    vacuity reasons. Raises ``SpecValidationError`` after ``max_attempts``
+    failed attempts — except when the only obstacle was vacuity, in which
+    case the artifacts report ``inconclusive`` (never "no violation").
     """
     # NOTE: .replace() instead of .format() — the system template contains a
     # literal JSON example with braces that .format() would try to parse.
@@ -246,8 +426,11 @@ def build_spec(
         {"role": "user", "content": USER_TEMPLATE.replace("{model_json}", model_json)},
     ]
     problems: list[str] = []
+    vacuity: list[str] = []
     tlc_output = ""
     tla = cfg = ""
+    assumptions: list[str] = []
+    last_results: list[dict] = []
 
     for attempt in range(1, max_attempts + 1):
         reply = client.chat(messages, temperature=0.0)
@@ -255,40 +438,60 @@ def build_spec(
             payload = extract_json(reply)
         except LLMError as exc:
             problems = [f"reply was not valid JSON: {exc}"]
+            vacuity = []
             tlc_output = ""
         else:
             problems, defined_names = _validate_structure(
                 payload, module_name, [inv.name for inv in model.invariants]
             )
+            vacuity = []
             if not problems:
                 tla, cfg = payload["tla"], payload["cfg"]
+                raw_assumptions = payload.get("assumptions") or []
+                assumptions = [str(a) for a in raw_assumptions if isinstance(a, str)]
                 if defined_names:
-                    # One TLC run per invariant: a single combined run lets
-                    # the first violation hide the others.
-                    problems, results, tlc_output = _run_per_invariant(
+                    problems, vacuity, results, tlc_output = _run_per_invariant(
                         tla, defined_names, module_name, tlc_timeout, jar, java
                     )
                 else:
-                    problems, results, tlc_output = _run_single(
+                    problems, vacuity, results, tlc_output = _run_single(
                         tla, cfg, module_name, tlc_timeout, jar, java
                     )
-                if not problems:
-                    return _artifacts(module_name, tla, cfg, attempt, results)
+                last_results = results
+                if not problems and not vacuity:
+                    return _artifacts(module_name, tla, cfg, attempt, results, assumptions)
+                if not problems and vacuity:
+                    has_violation = any(r["status"] == "violation" for r in results)
+                    if has_violation:
+                        # A real violation stands; note the vacuous passes
+                        # instead of regenerating the spec away.
+                        return _artifacts(
+                            module_name, tla, cfg, attempt, results, assumptions,
+                            vacuous=True, vacuity_reasons=vacuity,
+                        )
         if attempt < max_attempts:
+            feedback_problems = problems or vacuity
             messages = [
                 *messages,
                 {"role": "assistant", "content": reply},
                 {
                     "role": "user",
-                    "content": FEEDBACK_TEMPLATE.replace("{problems}", "\n".join(f"- {p}" for p in problems)).replace(
-                        "{tlc_output}", tlc_output or "(no TLC output)"
-                    ),
+                    "content": FEEDBACK_TEMPLATE.replace(
+                        "{problems}", "\n".join(f"- {p}" for p in feedback_problems)
+                    ).replace("{tlc_output}", tlc_output or "(no TLC output)"),
                 },
             ]
+    if vacuity and not problems:
+        # Attempts exhausted, but the only obstacle to a verdict was
+        # vacuity: report inconclusive — never "no violation".
+        return _artifacts(
+            module_name, tla, cfg, max_attempts, last_results, assumptions,
+            vacuous=True, vacuity_reasons=vacuity, inconclusive=True,
+        )
     raise SpecValidationError(problems, max_attempts)
 
 
-def _result_dict(name: str | None, result: TlcResult) -> dict:
+def _result_dict(name: str | None, result: TlcResult, vacuity: list[str] | None = None) -> dict:
     return {
         "name": name,
         "status": result.status,
@@ -299,6 +502,9 @@ def _result_dict(name: str | None, result: TlcResult) -> dict:
             for s in result.trace
         ],
         "output": result.output,
+        "vacuous": bool(vacuity),
+        "vacuity": list(vacuity or []),
+        "coverage": result.coverage,
     }
 
 
@@ -321,15 +527,20 @@ def _run_per_invariant(
     tlc_timeout: float,
     jar: str | Path | None,
     java: str | None,
-) -> tuple[list[str], list[dict], str]:
+) -> tuple[list[str], list[str], list[dict], str]:
     """Run TLC once per invariant so one violation cannot hide another.
 
-    Each run gets its own directory and a single-invariant cfg. A spec-level
-    TLC error or timeout aborts the remaining runs (they would fail the same
-    way) and is reported through ``problems`` for the feedback loop.
+    Each run gets its own directory, a single-invariant cfg and coverage
+    statistics. Returns (error_problems, vacuity_problems, results,
+    feedback). A spec-level TLC error or timeout aborts the remaining runs
+    (they would fail the same way) and is reported through
+    ``error_problems``; a vacuous pass is noted in ``vacuity_problems`` but
+    does not abort the remaining runs (the state space is the same for
+    every invariant — the first pass already tells).
     """
     results: list[dict] = []
     problems: list[str] = []
+    vacuity: list[str] = []
     feedback = ""
     with tempfile.TemporaryDirectory(prefix="tracehound-spec-") as tmp:
         for name in invariant_names:
@@ -339,13 +550,20 @@ def _run_per_invariant(
             (work / f"{module_name}.cfg").write_text(
                 f"SPECIFICATION Spec\nINVARIANT {name}\n", encoding="utf-8"
             )
-            result = run_tlc(work, module_name, jar=jar, java=java, timeout=tlc_timeout, workdir=work)
-            results.append(_result_dict(name, result))
+            result = run_tlc(
+                work, module_name, jar=jar, java=java, timeout=tlc_timeout,
+                workdir=work, coverage=True,
+            )
+            run_vacuity = _vacuity_problems(result, tla)
+            results.append(_result_dict(name, result, run_vacuity))
+            if result.status == "pass" and run_vacuity:
+                vacuity.extend(run_vacuity)
+                continue
             problems = _classify_tlc_result(result)
             if problems:
                 feedback = _feedback_text(result)
                 break
-    return problems, results, feedback
+    return problems, vacuity, results, feedback
 
 
 def _run_single(
@@ -355,24 +573,40 @@ def _run_single(
     tlc_timeout: float,
     jar: str | Path | None,
     java: str | None,
-) -> tuple[list[str], list[dict], str]:
+) -> tuple[list[str], list[str], list[dict], str]:
     """Fallback for models without named invariants: one run with the given cfg."""
     with tempfile.TemporaryDirectory(prefix="tracehound-spec-") as tmp:
         work = Path(tmp)
         (work / f"{module_name}.tla").write_text(tla, encoding="utf-8")
         (work / f"{module_name}.cfg").write_text(cfg, encoding="utf-8")
-        result = run_tlc(work, module_name, jar=jar, java=java, timeout=tlc_timeout, workdir=work)
-    results = [_result_dict(None, result)]
+        result = run_tlc(
+            work, module_name, jar=jar, java=java, timeout=tlc_timeout,
+            workdir=work, coverage=True,
+        )
+    vacuity = _vacuity_problems(result, tla)
+    results = [_result_dict(None, result, vacuity)]
     problems = _classify_tlc_result(result)
     feedback = _feedback_text(result) if problems else ""
-    return problems, results, feedback
+    return problems, vacuity, results, feedback
 
 
 def _artifacts(
-    module_name: str, tla: str, cfg: str, attempt: int, results: list[dict]
+    module_name: str,
+    tla: str,
+    cfg: str,
+    attempt: int,
+    results: list[dict],
+    assumptions: list[str] | None = None,
+    *,
+    vacuous: bool = False,
+    vacuity_reasons: list[str] | None = None,
+    inconclusive: bool = False,
 ) -> SpecArtifacts:
     """Build SpecArtifacts; compat fields describe the first violation (or
-    the single run), ``invariant_results`` carries every per-invariant run."""
+    the single run), ``invariant_results`` carries every per-invariant run.
+    ``inconclusive=True`` marks a run whose verdict is "inconclusive"
+    (vacuity blocked a valid verdict) — its compat fields stay empty so no
+    downstream stage can read them as "no violation"."""
     violation = next((r for r in results if r["status"] == "violation"), None)
     primary = violation or (results[0] if results else None)
     return SpecArtifacts(
@@ -381,9 +615,12 @@ def _artifacts(
         cfg=cfg,
         attempts=attempt,
         invariant_results=results,
-        tlc_status=primary["status"] if primary else None,
-        tlc_exit_code=primary["exit_code"] if primary else None,
-        tlc_invariant=primary["invariant"] if primary else None,
-        tlc_output=primary["output"] if primary else "",
-        tlc_trace=primary["trace"] if primary else [],
+        assumptions=list(assumptions or []),
+        vacuous=vacuous,
+        vacuity_reasons=list(vacuity_reasons or []),
+        tlc_status="inconclusive" if inconclusive else (primary["status"] if primary else None),
+        tlc_exit_code=None if inconclusive else (primary["exit_code"] if primary else None),
+        tlc_invariant=None if inconclusive else (primary["invariant"] if primary else None),
+        tlc_output="" if inconclusive else (primary["output"] if primary else ""),
+        tlc_trace=[] if inconclusive else (primary["trace"] if primary else []),
     )

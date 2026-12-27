@@ -217,3 +217,68 @@ def test_requirements_file_citation_out_of_range_rejected():
             build_model(
                 _client(srv.base_url), SAMPLE, "sample.py", requirements_text=req_text
             )
+
+
+# --- regression (fix 4): merge logically identical invariants -----------------
+
+
+def test_identical_descriptions_merge_without_llm_call():
+    """Two invariants stating the same property (identical normalized
+    description) merge structurally — the single scripted response proves
+    no semantic-merge call was made."""
+    payload = _valid_model()
+    payload["invariants"].append({
+        "name": "retry_bound_dup",
+        "description": payload["invariants"][0]["description"],  # identical
+        "citations": [{"start_line": _line_of("have been made"), "end_line": _line_of("have been made")}],
+    })
+    with MockLLMServer(responses=[json.dumps(payload)]) as srv:
+        model = build_model(_client(srv.base_url), SAMPLE, "sample.py")
+    assert [i.name for i in model.invariants] == ["retry_bound"]
+    assert model.merged == {"retry_bound": ["retry_bound_dup"]}
+    assert len(srv.requests) == 1  # no merge call: structural merge sufficed
+    # the kept invariant unioned the citations
+    assert len(model.invariants[0].citations) == 2
+
+
+def test_semantic_merge_groups_rephrased_invariants():
+    """Rephrased-but-identical properties are grouped by the (small) merge
+    call; the kept invariant uniones the citations."""
+    payload = _valid_model()
+    payload["invariants"].append({
+        "name": "retry_cap",
+        "description": "send() stops returning True after more than 3 attempts",
+        "citations": [{"start_line": _line_of("have been made"), "end_line": _line_of("have been made")}],
+    })
+    merge_reply = json.dumps({"merge": [["retry_bound", "retry_cap"]]})
+    with MockLLMServer(responses=[json.dumps(payload), merge_reply]) as srv:
+        model = build_model(_client(srv.base_url), SAMPLE, "sample.py")
+    assert [i.name for i in model.invariants] == ["retry_bound"]
+    assert model.merged == {"retry_bound": ["retry_cap"]}
+    assert len(model.invariants[0].citations) == 2
+    # the merge call carried both invariants
+    user = srv.requests[1]["body"]["messages"][1]["content"]
+    assert "retry_bound" in user and "retry_cap" in user
+
+
+def test_merge_call_failure_keeps_invariants():
+    """A failed/malformed merge reply must never break the stage: both
+    invariants survive, nothing is recorded as merged."""
+    payload = _valid_model()
+    payload["invariants"].append({
+        "name": "retry_cap",
+        "description": "send() stops returning True after more than 3 attempts",
+        "citations": [{"start_line": _line_of("have been made"), "end_line": _line_of("have been made")}],
+    })
+    with MockLLMServer(responses=[json.dumps(payload), "not json at all"]) as srv:
+        model = build_model(_client(srv.base_url), SAMPLE, "sample.py")
+    assert {i.name for i in model.invariants} == {"retry_bound", "retry_cap"}
+    assert model.merged == {}
+
+
+def test_single_invariant_no_merge_call():
+    """With one invariant there is nothing to merge and no merge call."""
+    with MockLLMServer(responses=[json.dumps(_valid_model())]) as srv:
+        model = build_model(_client(srv.base_url), SAMPLE, "sample.py")
+    assert len(srv.requests) == 1
+    assert model.merged == {}

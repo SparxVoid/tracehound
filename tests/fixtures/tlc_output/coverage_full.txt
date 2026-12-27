@@ -1,0 +1,55 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 40 and seed 4213611422209395011 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 33844] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\dev\tracehound\.exp\ExpA2.tla
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\Integers.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\_TLCTrace.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\Naturals.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\TLC.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\TLCExt.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\Sequences.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16568392678011258650\FiniteSets.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module ExpA2
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module ExpA2
+Starting... (2026-12-27 13:17:14)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-27 13:17:14.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 2.0E-18
+The coverage statistics at 2026-12-27 13:17:14 (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).
+<x line 3, col 10 to line 3, col 10 of module ExpA2>: 3
+<y line 3, col 13 to line 3, col 13 of module ExpA2>: 3
+<Init line 4, col 1 to line 4, col 4 of module ExpA2>: 1:1
+  line 4, col 9 to line 5, col 16 of module ExpA2: 1
+<A1 line 6, col 1 to line 6, col 2 of module ExpA2>: 3:3
+  line 6, col 10 to line 6, col 14 of module ExpA2: 3
+  |line 6, col 10 to line 6, col 10 of module ExpA2: 6
+  line 7, col 10 to line 7, col 19 of module ExpA2: 3
+  line 8, col 10 to line 8, col 20 of module ExpA2: 3
+<A2 line 9, col 1 to line 9, col 2 of module ExpA2>: 2:2
+  line 9, col 10 to line 9, col 15 of module ExpA2: 2
+  |line 9, col 10 to line 9, col 10 of module ExpA2: 6
+  line 10, col 10 to line 10, col 14 of module ExpA2: 2
+  |line 10, col 10 to line 10, col 10 of module ExpA2: 3
+  line 11, col 10 to line 11, col 19 of module ExpA2: 2
+  line 12, col 10 to line 12, col 20 of module ExpA2: 2
+<Stut line 13, col 1 to line 13, col 4 of module ExpA2>: 0:6
+  line 13, col 9 to line 13, col 12 of module ExpA2: 6
+  line 13, col 17 to line 13, col 34 of module ExpA2: 6
+<Inv line 15, col 1 to line 15, col 3 of module ExpA2>
+  line 15, col 8 to line 15, col 13 of module ExpA2: 6
+End of statistics.
+12 states generated, 6 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 6.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).
+Finished in 00s at (2026-12-27 13:17:14)

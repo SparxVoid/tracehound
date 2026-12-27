@@ -18,9 +18,21 @@ _VERDICT_LABEL = {
     "unconfirmed": "UNCONFIRMED",
     "observation": "OBSERVATION",
     "none": "NO VIOLATION FOUND",
+    "inconclusive": "INCONCLUSIVE",
     "error": "REPRODUCTION ERROR",
     "unknown": "UNKNOWN",
 }
+
+
+def _assumptions_lines(assumptions: list[str] | None) -> list[str]:
+    """Environment-event preconditions, printed next to each trace."""
+    if not assumptions:
+        return []
+    lines = ["Environment assumptions (preconditions on environment events):", ""]
+    for a in assumptions:
+        lines.append(f"- {a}")
+    lines.append("")
+    return lines
 
 
 def _fmt_citations(item) -> str:
@@ -69,6 +81,12 @@ def _model_section(record: RunRecord) -> str:
     if model.notes:
         lines.append(f"_Notes: {model.notes}_")
         lines.append("")
+    if model.merged:
+        lines.append("Merged logically identical invariants:")
+        lines.append("")
+        for kept, dropped in model.merged.items():
+            lines.append(f"- `{kept}` (merged: {', '.join(f'`{d}`' for d in dropped)})")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -115,14 +133,25 @@ def _spec_section(record: RunRecord) -> str:
     if results:
         lines.append("- TLC runs (one per invariant, so no violation can hide another):")
         lines.append("")
-        lines.append("| invariant | TLC status |")
-        lines.append("|---|---|")
+        lines.append("| invariant | TLC status | non-vacuous |")
+        lines.append("|---|---|---|")
         for r in results:
-            lines.append(f"| {r['name']} | {r['status']} |")
+            status = r["status"]
+            if r.get("vacuous"):
+                status += " (vacuous — inconclusive)"
+            vac = "no" if r.get("vacuous") else ("yes" if status.startswith(("pass", "violation")) else "-")
+            lines.append(f"| {r['name']} | {status} | {vac} |")
         lines.append("")
     else:
         lines.append(f"- TLC result: **{artifacts.tlc_status}**"
                      + (f" (invariant `{artifacts.tlc_invariant}`)" if artifacts.tlc_invariant else ""))
+        lines.append("")
+    vacuity_reasons = getattr(artifacts, "vacuity_reasons", None) or []
+    if vacuity_reasons:
+        lines.append("**Vacuity — the check is inconclusive, not a verdict:**")
+        lines.append("")
+        for reason in vacuity_reasons:
+            lines.append(f"- {reason}")
         lines.append("")
     lines.append("```tla")
     lines.append(artifacts.tla.rstrip())
@@ -138,6 +167,7 @@ def _spec_section(record: RunRecord) -> str:
         lines.append("### Counterexample trace")
         lines.append("")
         lines.extend(_trace_table(artifacts.tlc_trace))
+        lines.extend(_assumptions_lines(getattr(artifacts, "assumptions", None)))
     return "\n".join(lines)
 
 
@@ -200,6 +230,15 @@ def _findings_section(record: RunRecord) -> str:
             lines.append(f"Counterexample trace for `{inv or 'the invariant'}`:")
             lines.append("")
             lines.extend(_trace_table(f["trace"]))
+            lines.extend(_assumptions_lines(
+                getattr(record.spec_artifacts, "assumptions", None)
+            ))
+        if f.get("vacuity_reasons"):
+            lines.append("Vacuity reasons (the check is inconclusive, not a verdict):")
+            lines.append("")
+            for reason in f["vacuity_reasons"]:
+                lines.append(f"- {reason}")
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -259,6 +298,15 @@ def render_report(record: RunRecord) -> str:
         )
     elif kind == "none":
         sections.append("TLC model-checked the spec and found no violation of the modeled invariants.")
+    elif kind == "inconclusive":
+        sections.append(
+            "The model check was **inconclusive**: TLC did not complete a "
+            "non-vacuous check (an action never changed state, or a variable "
+            "never changes), so no verdict on the invariants is valid. This is "
+            "never reported as \"no violation\". Reasons:"
+        )
+        for reason in finding.get("vacuity_reasons", []) or []:
+            sections.append(f"- {reason}")
     elif kind == "error":
         sections.append(
             "The reproduction stage could not produce a conclusive test. "

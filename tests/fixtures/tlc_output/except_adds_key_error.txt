@@ -1,0 +1,39 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 27 and seed 4716177191082533464 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 36160] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\dev\tracehound\.exp\ExpH1.tla
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\Integers.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\_TLCTrace.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\Naturals.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\TLC.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\TLCExt.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\Sequences.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1005410235173501299\FiniteSets.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module ExpH1
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module ExpH1
+Starting... (2026-12-27 13:23:52)
+Computing initial states...
+Error: Attempted to apply function:
+<<1>>
+to argument 2, which is not in the domain of the function.
+While working on the initial state:
+f = <<1>>
+
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 4, column 9 to line 4, column 29 in ExpH1
+1. Line 7, column 8 to line 7, column 16 in ExpH1
+2. Line 7, column 8 to line 7, column 11 in ExpH1
+
+
+1 states generated, 1 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 1.
+Finished in 00s at (2026-12-27 13:23:52)

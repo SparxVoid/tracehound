@@ -132,7 +132,12 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
         json.dumps(MODEL_JSON),
         json.dumps({"verdict": "accept",
                     "reason": "the module docstring states the invariant explicitly"}),
-        json.dumps({"tla": SPEC_TLA, "cfg": CFG}),
+        json.dumps({"tla": SPEC_TLA, "cfg": CFG,
+                    "assumptions": [
+                        "an Ack only arrives for a message that was previously "
+                        "sent and is not yet acknowledged (Ack is guarded by the "
+                        "buffer state, never spontaneous)",
+                    ]}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -170,6 +175,10 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
 
     pytest_out = (run_dir / "repro" / "acked_not_pending" / "pytest_output.txt").read_text(encoding="utf-8")
     assert "INVARIANT VIOLATED: acked_not_pending" in pytest_out
+    # environment-event assumptions are listed next to the trace
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "Environment assumptions" in report
+    assert "previously sent" in report
     # the demo module itself was not modified by the run
     original = DEMO_SOURCE.read_text(encoding="utf-8")
     assert "BUG: no de-duplication" in original

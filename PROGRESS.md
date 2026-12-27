@@ -6,11 +6,12 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
-Current status (2026-12-27 12:25): milestones 1–7 implemented, four
-post-review fixes (André, 2026-12-27 morning), and the precision fix
+Current status (2026-12-27 13:50): milestones 1–7 implemented, four
+post-review fixes (André, 2026-12-27 morning), the precision fix
 (grounded invariants, observations, per-invariant TLC runs, completed-op
-guards — André, 2026-12-27 midday); 100/100 tests green; the demo runs end
-to end with real TLC + real pytest. The only open item is the
+guards — André, 2026-12-27 midday), and the vacuity/pitfalls/assumptions/
+merge fix (André, 2026-12-27 early afternoon); 113/113 tests green; the
+demo runs end to end with real TLC + real pytest. The only open item is the
 **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
 (André's choice, asked 01:17), so the LLM stages are verified against the
 in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
@@ -522,6 +523,114 @@ mock LLM): grounded violation confirmed, adversarially-rejected invariant
 reported as OBSERVATION with the rejection reason, no repro generated.
 
 README updated (grounding rules in "Finding status" + the rules list).
+
+---
+
+## Vacuity, TLA+ pitfalls, environment assumptions, invariant merge (André, 2026-12-27 ~13:00–13:50) — verified, 113/113 tests
+
+Four requirements: (1) a "pass" is only valid if TLC shows every action can
+fire and change state and every variable changes somewhere (use -coverage);
+invariants quantifying over an always-empty set must fail validation; report
+"inconclusive", never "no violation", and feed the reason back. (2) TLA+
+pitfalls into the spec prompt: EXCEPT cannot add keys to a function, and
+`!.m` means field "m". (3) Environment events (acks, replies, timeouts) need
+explicit preconditions on what caused them; list these assumptions in the
+report next to each trace. (4) Merge logically identical invariants.
+Constraint: nothing read or used outside the repo (experiments ran in a
+repo-local `.exp/` dir, since removed; fixtures recorded from real runs).
+
+### Real-TLC experiments that grounded the implementation (tla2tools 1.8.0)
+
+- `-coverage` requires an integer (minutes interval): `-coverage 1`. It
+  prints a `The coverage statistics at ...` block ... `End of statistics.`
+- Action entries `<Name line ...>: f:e` — **f = how often the action
+  changed state**: a FALSE-guarded action shows `0:0`, a pure-stutter
+  action (TRUE/UNCHANGED) shows `0:n`. This is the reliable non-vacuity
+  signal: every action must have f ≥ 1.
+- Variable entries `<x line ...>: N` are **not** a reliable change counter
+  at the 0/1 boundary: measured — never changed → 1, changed once → 1,
+  changed 2–3 times → 3 (ExpB2/ExpE/ExpA2 fixtures). "Every variable
+  changes somewhere" is therefore checked **structurally**: every declared
+  VARIABLE must be written (primed) by some action, not merely UNCHANGED.
+- EXCEPT: the form that parses is `[f EXCEPT ![k] = v]` (brackets wrap the
+  whole expression — the form the jar's own standard modules use);
+  `f [EXCEPT ...]`, `f EXCEPT ...` and `f[EXCEPT ...]` are parse errors.
+  Adding a key fails at runtime: "Attempted to apply function: <<1>> to
+  argument 2, which is not in the domain of the function" (fixture
+  `except_adds_key_error.txt`). Record `!.b` selects field "b": a missing
+  field fails "Attempted to select nonexistent field \"b\" from the record"
+  (fixture `except_record_field_error.txt`). `r!.m` outside EXCEPT does not
+  parse; plain `r.m` is field access. Adding keys works with the
+  constructor form `[x \in (DOMAIN f) \cup {k} |-> IF x = k THEN v ELSE
+  f[x]]` (verified passing).
+- Deadlock → "Error: Deadlock reached." exit 11 (already an error class).
+
+### Implementation
+
+- **Vacuity (fix 1):** `tlc.run_tlc(coverage=True)` adds `-coverage 1`;
+  `parse_coverage` extracts action/variable statistics (last block wins);
+  `spec._vacuity_problems` flags pass runs where an action changed state 0
+  times or a declared variable is never written. Vacuous passes are fed
+  back with the reasons; when attempts run out the artifacts report
+  `tlc_status="inconclusive"` (compat fields stay empty). The pipeline
+  emits an `inconclusive` finding; the report labels it **INCONCLUSIVE**
+  with the reasons — never "NO VIOLATION FOUND". Invariants quantifying
+  over a literal empty set (`\A m \in {} : ...`) fail `_validate_structure`
+  with feedback.
+- **Prompt pitfalls (fix 2):** the spec prompt now carries the verified
+  EXCEPT rule (cannot add keys; correct bracket form; constructor
+  alternative), the `!.m`-means-field rule, and the environment-event
+  precondition rule.
+- **Environment assumptions (fix 3):** the spec reply must carry
+  `assumptions` (list of non-empty strings — validated, fed back when
+  malformed); they flow into `SpecArtifacts.assumptions` and the report
+  prints them next to every counterexample trace (spec section and each
+  finding).
+- **Invariant merge (fix 4):** `model.merge_invariants` runs after
+  validation — structural merge on normalized descriptions (no LLM call
+  when everything merges), then one small LLM call grouping logically
+  identical invariants (fail-safe: failed/malformed replies keep
+  everything). Merged invariants keep the first name and union citations;
+  `StateModel.merged` records kept → dropped; the report lists merges; the
+  model prompt asks for one invariant per property up front.
+
+### Regression tests (13 new, 100 → 113, all green)
+
+- `tests/test_tlc_parser.py` (+4): coverage parsing on recorded real
+  outputs (`coverage_full.txt`, `coverage_vacuous.txt`), absent coverage →
+  None, vacuous output still classifies as pass with the flag in coverage.
+- `tests/test_spec_stage.py` (+4): vacuous pass → inconclusive after fed
+  back 5×, reasons name the action and the unwritten variable; empty-set
+  quantifier invariant → SpecValidationError with feedback; assumptions
+  required/validated/carried; prompt carries the EXCEPT/!.m/environment
+  rules.
+- `tests/test_pipeline_cli.py` (+1): vacuous spec end to end → exit 0,
+  pipeline.json `tlc_status: inconclusive`, report INCONCLUSIVE, no "NO
+  VIOLATION FOUND".
+- `tests/test_model_stage.py` (+4): structural merge without an LLM call,
+  semantic merge grouping rephrased invariants (citations unioned),
+  merge-call failure keeps everything, single invariant → no merge call.
+- Existing fixtures updated: spec replies carry `assumptions`, two-
+  invariant pipeline scripts carry the merge reply, demo e2e asserts the
+  assumptions next to the trace.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+113 passed in 108.60s (01:48)
+
+$ .venv/Scripts/python.exe <scratch>/gen_sample_run.py   # real CLI + mock LLM
+sample report written to C:\\dev\\tracehound\\examples\\retry_ack\\sample-report.md
+```
+
+The regenerated `examples/retry_ack/sample-report.md` shows the per-
+invariant TLC table with the non-vacuous column and the environment
+assumptions next to both traces. The vacuous/inconclusive path is
+exercised end to end by real TLC in `test_vacuous_pass_is_inconclusive_
+and_fed_back` and `test_inconclusive_run_on_vacuous_spec`.
+
+README updated (non-vacuity paragraph + rules bullet).
 
 ---
 

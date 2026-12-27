@@ -49,6 +49,9 @@ Rules:
   module or a line of the requirements file. Citing ordinary code lines is
   not a requirement — do not invent invariants that no requirement text
   supports.
+- Do not model the same property twice: if two requirements state the same
+  property (even in different words), merge them into ONE invariant that
+  cites both requirement lines.
 - Do not invent behavior that is not in the code. If something is ambiguous,
   cite what you see and mention the ambiguity in "notes".
 - Keep descriptions to one or two sentences.
@@ -165,14 +168,21 @@ class StateModel:
     events: list[ModelItem] = field(default_factory=list)
     invariants: list[ModelItem] = field(default_factory=list)
     notes: str = ""
+    # Merge bookkeeping (fix: logically identical invariants are merged):
+    # kept invariant name -> names merged into it. Empty when nothing was
+    # merged.
+    merged: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "states": [s.to_dict() for s in self.states],
             "events": [e.to_dict() for e in self.events],
             "invariants": [i.to_dict() for i in self.invariants],
             "notes": self.notes,
         }
+        if self.merged:
+            d["merged"] = {k: list(v) for k, v in self.merged.items()}
+        return d
 
     @classmethod
     def from_dict(cls, raw: Any) -> "StateModel":
@@ -186,6 +196,11 @@ class StateModel:
             setattr(model, kind, [ModelItem.from_dict(kind[:-1], item) for item in items])
         notes = raw.get("notes", "")
         model.notes = notes if isinstance(notes, str) else ""
+        merged_raw = raw.get("merged")
+        if isinstance(merged_raw, dict):
+            for kept, dropped in merged_raw.items():
+                if isinstance(kept, str) and isinstance(dropped, list):
+                    model.merged[kept] = [str(n) for n in dropped if isinstance(n, str)]
         return model
 
     def all_items(self) -> list[ModelItem]:
@@ -297,7 +312,10 @@ def build_model(
         else:
             problems = _validate(model, lines, doc_ranges, req_lines)
             if not problems:
-                return model
+                # Merge logically identical invariants before returning
+                # (structural pass always; one small LLM call when two or
+                # more distinct invariants remain).
+                return merge_invariants(client, model)
         if attempt < max_attempts:
             messages = [
                 *messages,
@@ -305,6 +323,128 @@ def build_model(
                 {"role": "user", "content": _FEEDBACK_TEMPLATE.format(problems="\n".join(f"- {p}" for p in problems))},
             ]
     raise ModelValidationError(problems, last_reply)
+
+
+# --- merging logically identical invariants ----------------------------------
+#
+# The model sometimes states the same property twice under different names.
+# Two merges run, in order:
+#   1. structural — identical normalized descriptions merge with no LLM call;
+#   2. semantic — when two or more distinct invariants remain, ONE small LLM
+#      call proposes groups of logically identical invariants (it must group
+#      them explicitly; a failed or malformed call keeps everything).
+# Merged invariants keep the first member's name and union the citations.
+
+_MERGE_SYSTEM = """\
+You are the deduplication stage of a bug-finding pipeline. You receive a
+list of candidate invariants (name + description) for one Python module.
+Some may state the same property in different words.
+
+Identify groups of invariants that are LOGICALLY IDENTICAL — the same
+property, possibly rephrased (e.g. "X never exceeds N" and "X is bounded
+by N"). Invariants stating different properties are NOT identical, even
+when they look similar: do not merge them.
+
+Return ONLY a JSON object: {"merge": [[name, name], ...]} — one array per
+group of identical invariants (each group with at least two names). Use
+{"merge": []} when no two invariants are logically identical.
+"""
+
+_MERGE_USER = """\
+Invariants:
+{listing}
+
+Return ONLY the JSON object.
+"""
+
+
+def _norm_desc(text: str) -> str:
+    """Normalized description key: case- and punctuation-insensitive."""
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _union_citations(primary: ModelItem, other: ModelItem) -> None:
+    seen = {(c.start_line, c.end_line, c.file) for c in primary.citations}
+    for c in other.citations:
+        key = (c.start_line, c.end_line, c.file)
+        if key not in seen:
+            primary.citations.append(c)
+            seen.add(key)
+
+
+def _structural_merge(
+    invariants: list[ModelItem],
+) -> tuple[list[ModelItem], dict[str, list[str]]]:
+    kept: list[ModelItem] = []
+    merged: dict[str, list[str]] = {}
+    by_key: dict[str, ModelItem] = {}
+    for inv in invariants:
+        key = _norm_desc(inv.description)
+        primary = by_key.get(key)
+        if primary is not None:
+            _union_citations(primary, inv)
+            merged.setdefault(primary.name, []).append(inv.name)
+        else:
+            by_key[key] = inv
+            kept.append(inv)
+    return kept, merged
+
+
+def _semantic_merge(
+    client: LLMClient,
+    invariants: list[ModelItem],
+    merged: dict[str, list[str]],
+) -> tuple[list[ModelItem], dict[str, list[str]]]:
+    """One small LLM call groups logically identical invariants. Fail-safe:
+    transport failures, malformed replies and unknown names never merge
+    anything and never raise — merging problems must not break the stage."""
+    if len(invariants) < 2:
+        return invariants, merged
+    listing = "\n".join(f"- {i.name}: {i.description}" for i in invariants)
+    messages = [
+        {"role": "system", "content": _MERGE_SYSTEM},
+        {"role": "user", "content": _MERGE_USER.format(listing=listing)},
+    ]
+    try:
+        reply = client.chat(messages, temperature=0.0)
+        payload = extract_json(reply)
+    except (LLMError, ValueError):
+        return invariants, merged
+    if not isinstance(payload, dict):
+        return invariants, merged
+    groups = payload.get("merge")
+    if not isinstance(groups, list):
+        return invariants, merged
+    by_name = {i.name: i for i in invariants}
+    dropped: set[str] = set()
+    for group in groups:
+        if not isinstance(group, list) or len(group) < 2:
+            continue
+        members = [
+            n for n in group
+            if isinstance(n, str) and n in by_name and n not in dropped
+        ]
+        if len(members) < 2:
+            continue
+        primary = by_name[members[0]]
+        for other_name in members[1:]:
+            other = by_name[other_name]
+            _union_citations(primary, other)
+            dropped.add(other_name)
+            merged.setdefault(primary.name, []).append(other_name)
+    if dropped:
+        invariants = [i for i in invariants if i.name not in dropped]
+    return invariants, merged
+
+
+def merge_invariants(client: LLMClient, model: StateModel) -> StateModel:
+    """Merge logically identical invariants in place; returns the model.
+    ``model.merged`` records kept name -> merged-away names."""
+    kept, merged = _structural_merge(model.invariants)
+    kept, merged = _semantic_merge(client, kept, merged)
+    model.invariants = kept
+    model.merged = merged
+    return model
 
 
 # --- invariant grounding verification ---------------------------------------

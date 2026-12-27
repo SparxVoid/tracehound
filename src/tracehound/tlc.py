@@ -43,6 +43,19 @@ _STATE_RE = re.compile(r"^State (\d+): <(.*)>$")
 _VAR_RE = re.compile(r"^(\w+) = (.*)$")
 _STATES_GENERATED_RE = re.compile(r"^\d+ states generated")
 
+# Coverage statistics (TLC -coverage <minutes>), verified against real output
+# of TLC2 2026.12.26.220436. A variable entry carries a single count; an
+# action/Init entry carries "changed:evaluated" (first number = how often the
+# action changed state; a FALSE-guarded action shows 0:0). Invariant entries
+# carry no count on the header line. Sub-lines (indented) are ignored.
+_COV_START_RE = re.compile(r"^The coverage statistics at ")
+_COV_VAR_RE = re.compile(
+    r"^<(\w+) line \d+, col \d+ to line \d+, col \d+ of module (\w+)>: (\d+)$"
+)
+_COV_ACTION_RE = re.compile(
+    r"^<(\w+) line \d+, col \d+ to line \d+, col \d+ of module (\w+)>: (\d+):(\d+)$"
+)
+
 
 @dataclass
 class TraceState:
@@ -65,10 +78,52 @@ class TlcResult:
     errors: list[str]
     output: str
     duration_s: float = 0.0
+    # Parsed "-coverage" statistics of the LAST coverage block in the output
+    # (None when no coverage block is present): {"actions": {name: (changed,
+    # evaluated)}, "variables": {name: count}}. The variable count is not a
+    # reliable change-counter at the 0/1 boundary (TLC prints 1 for both a
+    # variable that never changed and one that changed exactly once — see
+    # PROGRESS.md), so vacuity logic uses it only as corroboration.
+    coverage: dict | None = None
 
     @property
     def ok(self) -> bool:
         return self.status == "pass"
+
+
+def parse_coverage(output: str) -> dict | None:
+    """Parse TLC's coverage statistics block(s); None when absent.
+
+    When several blocks are present (the -coverage interval fires
+    periodically), the LAST block wins — it is the most recent snapshot.
+    """
+    actions: dict[str, tuple[int, int]] = {}
+    variables: dict[str, int] = {}
+    in_block = False
+    found = False
+    for raw in output.splitlines():
+        line = raw.rstrip()
+        if _COV_START_RE.match(line):
+            in_block = True
+            found = True
+            actions = {}
+            variables = {}
+            continue
+        if in_block and line.startswith("End of statistics"):
+            in_block = False
+            continue
+        if not in_block:
+            continue
+        m = _COV_ACTION_RE.match(line)
+        if m:
+            actions[m.group(1)] = (int(m.group(3)), int(m.group(4)))
+            continue
+        m = _COV_VAR_RE.match(line)
+        if m:
+            variables[m.group(1)] = int(m.group(3))
+    if not found:
+        return None
+    return {"actions": actions, "variables": variables}
 
 
 def resolve_jar(jar: str | os.PathLike[str] | None = None) -> Path:
@@ -156,6 +211,7 @@ def parse_tlc_output(output: str, exit_code: int | None) -> TlcResult:
     reported as ``error``, never silently treated as a pass.
     """
     errors = _collect_errors(output)
+    coverage = parse_coverage(output)
     m = _VIOLATION_RE.search(output)
     if m:
         return TlcResult(
@@ -165,6 +221,7 @@ def parse_tlc_output(output: str, exit_code: int | None) -> TlcResult:
             trace=_parse_trace(output),
             errors=errors,
             output=output,
+            coverage=coverage,
         )
     if PASS_MARKER in output and not errors and exit_code in (0, None):
         return TlcResult(
@@ -174,6 +231,7 @@ def parse_tlc_output(output: str, exit_code: int | None) -> TlcResult:
             trace=[],
             errors=errors,
             output=output,
+            coverage=coverage,
         )
     if not errors:
         if exit_code == 0:
@@ -187,6 +245,7 @@ def parse_tlc_output(output: str, exit_code: int | None) -> TlcResult:
         trace=[],
         errors=errors,
         output=output,
+        coverage=coverage,
     )
 
 
@@ -199,11 +258,16 @@ def run_tlc(
     timeout: float = DEFAULT_TIMEOUT_S,
     workdir: str | os.PathLike[str] | None = None,
     extra_args: tuple[str, ...] = (),
+    coverage: bool = False,
 ) -> TlcResult:
     """Run TLC on ``<module>`` (``<module>.tla`` + ``<module>.cfg`` in *spec_dir*).
 
     TLC runs with its working directory set to *workdir* (default: *spec_dir*)
     so its runtime artifacts land there instead of polluting the spec folder.
+
+    With ``coverage=True`` TLC is invoked with ``-coverage 1`` (the option
+    requires an integer interval in minutes) and the parsed statistics are
+    attached to the result — the basis of the vacuity check.
     """
     spec_dir = Path(spec_dir)
     jar_path = resolve_jar(jar)
@@ -231,8 +295,10 @@ def run_tlc(
         "tlc2.TLC",
         "-nowarning",
         *extra_args,
-        module,
     ]
+    if coverage:
+        cmd += ["-coverage", "1"]
+    cmd.append(module)
     start = time.monotonic()
     try:
         proc = subprocess.run(

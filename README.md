@@ -63,6 +63,16 @@ in its own TLC run, so one violation cannot hide another, and requirements
 about completed operations are guarded so they are not checked in
 intermediate states between steps.
 
+A "pass" is only a verdict when the model check was **non-vacuous**: TLC
+runs with coverage statistics, and every action must be able to fire and
+change state and every variable must change somewhere. A vacuous check is
+reported as **inconclusive** — never as "no violation" — and the reason is
+fed back to the modeler. Invariants quantifying over an always-empty set
+fail validation. The spec stage lists the **environment assumptions**
+(explicit preconditions on acks, replies, timeouts) next to each
+counterexample trace, and logically identical invariants are merged before
+modeling, so one property is never reported twice.
+
 ## Scope
 
 - **In scope (v1):** Python modules with explicit state — small to medium
@@ -156,6 +166,8 @@ These are engineering rules for the tool and for its development log:
 - An invariant is confirmed only when an explicit requirement (docstring or
   requirements file) states it and an adversarial check cannot reject that;
   otherwise it is reported as an *observation*, never confirmed.
+- A vacuous model check (an action never changes state, a variable never
+  changes) is reported as *inconclusive*, never as "no violation".
 - Keep each LLM call small and focused; persist intermediates; read
   PROGRESS.md before continuing after a restart.
 - After 3 distinct failed attempts at one problem, record it and move on to

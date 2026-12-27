@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tracehound.tlc import PASS_MARKER, parse_tlc_output
+from tracehound.tlc import PASS_MARKER, parse_coverage, parse_tlc_output
 
 FIXTURES = Path(__file__).parent / "fixtures" / "tlc_output"
 
@@ -126,3 +126,43 @@ def test_multivariable_violation_vars_parsed():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# --- regression (vacuity): coverage-statistics parsing ------------------------
+#
+# Fixtures were produced by real TLC runs (TLC2 2026.12.26.220436) with
+# "-coverage 1": coverage_full.txt checks a non-vacuous spec (both actions
+# change state), coverage_vacuous.txt has a FALSE-guarded action that never
+# fires (0:0).
+
+def test_parse_coverage_full_run():
+    cov = parse_coverage(_recorded("coverage_full.txt"))
+    assert cov is not None
+    # action entries are (changed, evaluated): A1 changed state 3 times,
+    # A2 twice, the pure-stutter action never (0:6).
+    assert cov["actions"]["A1"] == (3, 3)
+    assert cov["actions"]["A2"] == (2, 2)
+    assert cov["actions"]["Stut"] == (0, 6)
+    assert cov["actions"]["Init"] == (1, 1)
+    assert "x" in cov["variables"] and "y" in cov["variables"]
+
+
+def test_parse_coverage_vacuous_run():
+    cov = parse_coverage(_recorded("coverage_vacuous.txt"))
+    assert cov is not None
+    # a FALSE-guarded action never fires and never changes state
+    assert cov["actions"]["A2"] == (0, 0)
+    assert cov["actions"]["A1"] == (3, 3)
+
+
+def test_parse_coverage_absent_is_none():
+    assert parse_coverage(PASS_MARKER + "\n3 states generated") is None
+
+
+def test_vacuous_output_classified_pass_but_cov_flags_action():
+    """The recorded vacuous run still classifies as a pass by markers — the
+    vacuity signal lives in the parsed coverage, not the status."""
+    result = parse_tlc_output(_recorded("coverage_vacuous.txt"), 0)
+    assert result.status == "pass"
+    assert result.coverage is not None
+    assert result.coverage["actions"]["A2"][0] == 0

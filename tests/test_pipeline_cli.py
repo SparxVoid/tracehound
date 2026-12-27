@@ -124,7 +124,7 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,  # adversarial grounding check for success_bound
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -191,7 +191,7 @@ def test_no_violation_run(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": PASSING_TLA, "cfg": CFG}),
+        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": []}),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -213,7 +213,7 @@ def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -254,7 +254,7 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -341,9 +341,10 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(TWO_INV_MODEL),
+        json.dumps({"merge": []}),  # semantic-merge call: no duplicates
         VERIFY_ACCEPT,  # non_negative
         VERIFY_ACCEPT,  # upper_bound
-        json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG}),
+        json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": []}),
         json.dumps({"test_code": REPRO_TWO_INV}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -441,9 +442,10 @@ def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(MIXED_MODEL),
+        json.dumps({"merge": []}),  # semantic-merge call: no duplicates
         VERIFY_ACCEPT,                 # upper_seven: quote states the property
         VERIFY_REJECT_INVENTED,        # invented: quote does NOT state it
-        json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG}),
+        json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG, "assumptions": []}),
         json.dumps({"test_code": REPRO_MIXED}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -472,6 +474,51 @@ def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
     assert "not grounded" in report
     obs = report.split("### OBSERVATION")[1]
     assert "never exceeds 5" in obs or ">= 0" in obs
+
+
+# --- regression (vacuity): inconclusive, never "no violation" -----------------
+
+# 'Timeout' never changes state and 'y' is never written: the run passes but
+# vacuously — the pipeline must report INCONCLUSIVE.
+VACUOUS_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x, y
+Init == /\\ x = 0
+        /\\ y = 0
+Send == /\\ x < 3
+        /\\ x' = x + 1
+        /\\ UNCHANGED y
+Timeout == TRUE /\\ UNCHANGED <<x, y>>
+Spec == Init /\\ [][Send \\/ Timeout]_<<x, y>>
+success_bound == x <= 5
+====
+"""
+
+VACUOUS_CFG = "SPECIFICATION Spec\nINVARIANT success_bound\n"
+
+
+def test_inconclusive_run_on_vacuous_spec(tmp_path, monkeypatch):
+    """A vacuous pass is reported INCONCLUSIVE — never 'NO VIOLATION
+    FOUND' — with the vacuity reasons in the report and pipeline.json."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    spec_reply = json.dumps({"tla": VACUOUS_TLA, "cfg": VACUOUS_CFG, "assumptions": []})
+    responses = [json.dumps(MODEL_JSON), VERIFY_ACCEPT] + [spec_reply] * 5
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = _run_dir(runs_dir)
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["stages"]["spec"]["tlc_status"] == "inconclusive"
+    assert record["stages"]["spec"]["vacuous"] is True
+    assert record["finding"]["kind"] == "inconclusive"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "INCONCLUSIVE" in report
+    assert "NO VIOLATION FOUND" not in report
+    assert "never changed state" in report
+    assert "no action ever writes" in report
 
 
 # --- regression (fix 4): LLM timeouts reported cleanly -----------------------

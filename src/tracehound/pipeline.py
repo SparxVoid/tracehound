@@ -93,7 +93,7 @@ def _invariant_info(model: StateModel | None, name: str) -> tuple[str, str]:
     return name, f"TLA+ invariant {name} from the generated spec"
 
 
-_SUMMARY_ORDER = ("confirmed", "unconfirmed", "observation", "error", "none")
+_SUMMARY_ORDER = ("confirmed", "unconfirmed", "observation", "error", "inconclusive", "none")
 
 
 def _summary_finding(findings: list[dict]) -> dict:
@@ -169,6 +169,7 @@ def run_pipeline(
             states=len(model.states),
             events=len(model.events),
             invariants=len(model.invariants),
+            merged_invariants=model.merged,
             verification={c.name: c.to_dict() for c in checks},
         )
     except (ModelValidationError, LLMError) as exc:
@@ -197,12 +198,16 @@ def run_pipeline(
         (spec_dir / "spec.json").write_text(
             json.dumps(artifacts.to_dict(), indent=2), encoding="utf-8"
         )
-        stage.update(
-            status="ok",
-            attempts=artifacts.attempts,
-            tlc_status=artifacts.tlc_status,
-            tlc_invariant=artifacts.tlc_invariant,
-        )
+        stage_update: dict[str, Any] = {
+            "status": "ok",
+            "attempts": artifacts.attempts,
+            "tlc_status": artifacts.tlc_status,
+            "tlc_invariant": artifacts.tlc_invariant,
+        }
+        if artifacts.vacuous:
+            stage_update["vacuous"] = True
+            stage_update["vacuity_reasons"] = artifacts.vacuity_reasons
+        stage.update(stage_update)
     except (SpecValidationError, LLMError) as exc:
         stage.update(problems=getattr(exc, "problems", [str(exc)]))
         record.error = f"spec stage failed: {exc}"
@@ -289,11 +294,24 @@ def run_pipeline(
                 },
             })
     if not violations:
-        findings = [{
-            "kind": "none",
-            "invariant": None,
-            "description": "TLC found no violation of the modeled invariants.",
-        }]
+        if artifacts.tlc_status == "inconclusive":
+            # Vacuity blocked a valid verdict: report inconclusive, never
+            # "no violation".
+            findings = [{
+                "kind": "inconclusive",
+                "invariant": None,
+                "description": (
+                    "The model check was inconclusive: TLC did not complete a "
+                    "non-vacuous check, so no verdict on the invariants is valid."
+                ),
+                "vacuity_reasons": artifacts.vacuity_reasons,
+            }]
+        else:
+            findings = [{
+                "kind": "none",
+                "invariant": None,
+                "description": "TLC found no violation of the modeled invariants.",
+            }]
     if repro_statuses:
         stage.update(
             status="ok" if "error" not in repro_statuses else "error",

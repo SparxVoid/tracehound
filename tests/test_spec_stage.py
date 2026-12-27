@@ -81,8 +81,12 @@ def _client(base_url: str) -> LLMClient:
     return LLMClient(base_url=base_url, model="mock-model", api_key="***", retry_backoff_s=0.01)
 
 
-def _reply(tla: str, cfg: str = VALID_CFG) -> str:
-    return json.dumps({"tla": tla, "cfg": cfg})
+def _reply(tla: str, cfg: str = VALID_CFG, assumptions: list | None = None) -> str:
+    return json.dumps({
+        "tla": tla,
+        "cfg": cfg,
+        "assumptions": assumptions if assumptions is not None else [],
+    })
 
 
 def test_happy_path_pass():
@@ -330,3 +334,116 @@ def test_two_step_guarded_spec_passes():
     with MockLLMServer(responses=[_reply(GUARDED_TLA, GUARDED_CFG)]) as srv:
         guarded = build_spec(_client(srv.base_url), TWO_STEP_MODEL, jar=JAR)
     assert guarded.tlc_status == "pass"
+
+
+# --- regression (fix 1): vacuity — inconclusive, never "no violation" ---------
+
+# 'Timeout' is always enabled but never changes state (coverage 0), and 'y'
+# is declared but never written by any action: the run passes (bounded ==
+# x <= 5 holds) but the pass is vacuous.
+VACUOUS_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x, y
+Init == /\\ x = 0
+        /\\ y = 0
+Send == /\\ x < 3
+        /\\ x' = x + 1
+        /\\ UNCHANGED y
+Timeout == TRUE /\\ UNCHANGED <<x, y>>
+Next == Send \\/ Timeout
+Spec == Init /\\ [][Next]_<<x, y>>
+bounded == x <= 5
+====
+"""
+
+
+def test_vacuous_pass_is_inconclusive_and_fed_back():
+    """A pass where an action never changes state and a variable is never
+    written is NOT 'no violation': the reasons are fed back, and when the
+    attempts run out the run is reported inconclusive."""
+    with MockLLMServer(responses=[_reply(VACUOUS_TLA)] * 5) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.tlc_status == "inconclusive"
+    assert artifacts.vacuous is True
+    # compat fields stay empty so nothing downstream reads them as a verdict
+    assert artifacts.tlc_invariant is None
+    assert artifacts.tlc_trace == []
+    reasons = " ".join(artifacts.vacuity_reasons)
+    assert "Timeout" in reasons and "never changed state" in reasons
+    assert "'y'" in reasons and "no action ever writes" in reasons
+    assert len(srv.requests) == 5  # every attempt was fed back
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "never changed state" in feedback
+    # the per-run results carry the vacuity detail
+    assert artifacts.invariant_results[0]["vacuous"] is True
+
+
+def test_empty_set_quantifier_invariant_rejected():
+    """An invariant quantifying over an always-empty (literal) set is
+    vacuously true and must fail validation, with the reason fed back."""
+    empty_set_tla = """\
+---- MODULE Model ----
+EXTENDS Integers, FiniteSets
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == \\A m \\in {} : m = m
+====
+"""
+    with MockLLMServer(responses=[_reply(empty_set_tla)] * 5) as srv:
+        with pytest.raises(SpecValidationError) as exc_info:
+            build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert exc_info.value.attempts == 5
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "empty set" in feedback
+
+
+# --- regression (fix 3): environment-event assumptions ------------------------
+
+
+def test_assumptions_required_validated_and_carried():
+    """The spec reply must carry 'assumptions' (the explicit preconditions
+    on environment events); shape problems are fed back, valid ones reach
+    the artifacts (the report prints them next to each trace)."""
+    no_assumptions = json.dumps({"tla": VALID_TLA, "cfg": VALID_CFG})
+    with MockLLMServer(responses=[no_assumptions, _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "assumptions" in feedback
+
+    malformed = json.dumps({"tla": VALID_TLA, "cfg": VALID_CFG, "assumptions": ["ok", 5]})
+    with MockLLMServer(responses=[malformed, _reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "assumptions" in feedback
+
+    with_assumptions = json.dumps({
+        "tla": VALID_TLA,
+        "cfg": VALID_CFG,
+        "assumptions": ["a retry only happens after a send was attempted"],
+    })
+    with MockLLMServer(responses=[with_assumptions]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.assumptions == ["a retry only happens after a send was attempted"]
+    assert artifacts.to_dict()["assumptions"] == artifacts.assumptions
+
+
+# --- regression (fix 2): TLA+ pitfall rules in the prompt ---------------------
+
+
+def test_prompt_contains_tla_pitfall_and_environment_rules():
+    """The spec prompt carries the verified TLA+ pitfalls (EXCEPT cannot
+    add keys; !.m means field "m") and the environment-event precondition
+    rule with the assumptions list."""
+    with MockLLMServer(responses=[_reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "EXCEPT updates an EXISTING key" in system
+    assert "cannot add keys" in system
+    assert "!.m" in system
+    assert "Environment events" in system
+    assert "assumptions" in system

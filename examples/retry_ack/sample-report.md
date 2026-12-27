@@ -8,9 +8,9 @@
 
 # tracehound report
 
-- run: `20261227-122218-8b7f4b`
-- started: 2026-12-27 12:22:18
-- finished: 2026-12-27 12:22:20
+- run: `20261227-134911-83445e`
+- started: 2026-12-27 13:49:11
+- finished: 2026-12-27 13:49:13
 - source: `C:\dev\tracehound\examples\retry_ack.py`
 - python: 3.13.17
 
@@ -59,9 +59,9 @@ reported as an observation.
 - generation attempts: 1
 - TLC runs (one per invariant, so no violation can hide another):
 
-| invariant | TLC status |
-|---|---|
-| acked_not_pending | violation |
+| invariant | TLC status | non-vacuous |
+|---|---|---|
+| acked_not_pending | violation | yes |
 
 ```tla
 ---- MODULE Model ----
@@ -109,6 +109,10 @@ INVARIANT acked_not_pending
 | 2 | Next line 25, col 30 to line 25, col 52 of module Model | `buffer` = <<1>>, `retries` = 1, `acked` = {} |
 | 3 | Next line 25, col 30 to line 25, col 52 of module Model | `buffer` = <<1, 1>>, `retries` = 2, `acked` = {} |
 | 4 | Ack(1) line 22, col 5 to line 24, col 25 of module Model | `buffer` = <<1>>, `retries` = 2, `acked` = {1} |
+
+Environment assumptions (preconditions on environment events):
+
+- an Ack only arrives for a message that was previously sent and is not yet acknowledged (Ack is guarded by the buffer state, never spontaneous)
 
 ## Findings
 
@@ -159,6 +163,10 @@ Counterexample trace for `acked_not_pending`:
 | 2 | Next line 25, col 30 to line 25, col 52 of module Model | `buffer` = <<1>>, `retries` = 1, `acked` = {} |
 | 3 | Next line 25, col 30 to line 25, col 52 of module Model | `buffer` = <<1, 1>>, `retries` = 2, `acked` = {} |
 | 4 | Ack(1) line 22, col 5 to line 24, col 25 of module Model | `buffer` = <<1>>, `retries` = 2, `acked` = {1} |
+
+Environment assumptions (preconditions on environment events):
+
+- an Ack only arrives for a message that was previously sent and is not yet acknowledged (Ack is guarded by the buffer state, never spontaneous)
 
 ## Stage status
 
