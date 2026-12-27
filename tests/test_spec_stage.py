@@ -597,3 +597,52 @@ def test_fabricated_invariant_for_zero_invariant_model_rejected():
     payload = json.loads(_reply(VALID_TLA, "SPECIFICATION Spec\nINVARIANT invented\n"))
     problems, _defined = _validate_structure(payload, "Model", [])
     assert any("must not invent" in p for p in problems)
+
+
+# --- regression (review finding 5): tautologies are not verdicts ------------
+
+TAUTOLOGY_TLA = VALID_TLA.replace(
+    "bounded == retries <= 3", "bounded == retries = retries"
+)
+
+
+def test_tautological_invariant_rejected_with_feedback():
+    """Regression (review finding 5): 'retries = retries' is true in every
+    state — a tautology. Validation rejects it and feeds the reason back;
+    a check on an invariant that can never be false must never end the
+    loop with a passing verdict."""
+    with MockLLMServer(responses=[_reply(TAUTOLOGY_TLA)] * 5) as srv:
+        with pytest.raises(SpecValidationError) as exc_info:
+            build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert exc_info.value.attempts == 5
+    assert any("tautology" in p for p in exc_info.value.problems)
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "tautology" in feedback
+
+
+def test_bool_classifier_decides_common_shapes_and_stays_honest():
+    """Unit level: provable tautologies/contradictions are decided;
+    everything else stays 'unknown' — never guessed. A 'pass' on a
+    tautology proves nothing, and falsifiability that cannot be decided
+    must be reported as such, never as 'no violation'."""
+    from tracehound.spec import _bool_class, invariant_falsifiability
+
+    # provable tautologies (can never be false)
+    assert _bool_class("retries = retries") == "true"
+    assert _bool_class("x < x + 1") == "true"
+    assert _bool_class("x = x + 0") == "true"
+    assert _bool_class("x <= x") == "true"
+    assert _bool_class("TRUE") == "true"
+    assert _bool_class("P => P") == "true"
+    assert _bool_class("x \\subseteq x") == "true"
+    assert _bool_class("\\A m \\in S : m = m") == "true"
+    assert _bool_class("x = x /\\ y = y") == "true"
+    # provable contradictions (false in every state)
+    assert _bool_class("x < x") == "false"
+    # undecided shapes stay honest
+    assert _bool_class("retries <= 3") == "unknown"
+    assert _bool_class("acked \\subseteq sent") == "unknown"
+    assert _bool_class("\\A m \\in S : m \\in T") == "unknown"
+    # falsifiability verdicts on real spec bodies
+    assert invariant_falsifiability(VALID_TLA, "bounded") == "falsifiable"
+    assert invariant_falsifiability(TAUTOLOGY_TLA, "bounded") == "tautology"

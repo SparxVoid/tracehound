@@ -66,6 +66,11 @@ Hard rules:
 - An invariant may not quantify over a set that is always empty (e.g.
   "\\A m \\in {} : ..."): such an invariant is vacuously true and fails
   validation. Quantify only over sets the model can actually populate.
+- Every invariant must be able to be FALSE in some state: never write a
+  tautology ("x = x", "x <= x", "x < x + 1", "TRUE", "P => P"). A
+  tautology can never be violated, so checking it proves nothing; it is
+  rejected at validation. An invariant whose falsifiability cannot be
+  decided is reported as inconclusive, never as "no violation".
 - The cfg string must contain "SPECIFICATION Spec" and exactly one
   "INVARIANT <name>" line per invariant operator defined in the tla.
 - The state space MUST be finite: bound every counter, queue and set with
@@ -322,6 +327,432 @@ def _empty_set_invariant_problems(tla: str, invariant_names: list[str]) -> list[
     return problems
 
 
+# --- tautology / falsifiability (review finding 5) ---------------------------
+#
+# An invariant that is a tautology — true in every state — can never be
+# violated: a TLC "pass" on it proves nothing. Two sound, partial checks:
+#
+# 1. Validation rejects invariants that are provably true in every state
+#    (the feedback loop then asks for a property that can be false).
+# 2. A "none" verdict additionally requires that every checked invariant
+#    CAN be false in some type-correct state. "Type-correct" here means a
+#    valuation of the declared variables under which the invariant
+#    expression is evaluable (TLA+ is untyped): for a linear comparison
+#    whose difference depends on a variable, moving that variable across
+#    the comparison threshold yields such a valuation, so the invariant
+#    can be false. Falsifiability that cannot be decided with these tools
+#    is reported as such — never as "no violation".
+#
+# Both checks are conservative: anything they cannot prove true or false
+# stays "unknown" — it is never guessed.
+
+
+def _strip_comments(expr: str) -> str:
+    """Remove TLA+ comments (\\* line comments and (* ... *) blocks)."""
+    e = re.sub(r"\\\*[^\n]*", "", expr)
+    e = re.sub(r"\(\*.*?\*\)", "", e, flags=re.S)
+    return e
+
+
+def _norm(expr: str) -> str:
+    """Whitespace-insensitive form for operand-identity checks."""
+    return re.sub(r"\s+", "", _strip_comments(expr))
+
+
+def _strip_outer_parens(expr: str) -> str:
+    """Remove redundant outermost parentheses (balanced pairs only)."""
+    e = expr.strip()
+    while e.startswith("(") and e.endswith(")"):
+        depth = 0
+        close = -1
+        for i, ch in enumerate(e):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close = i
+                    break
+        if close != len(e) - 1:
+            break
+        e = e[1:-1].strip()
+    return e
+
+
+def _split_top_level(expr: str, op: str) -> list[str] | None:
+    """Split ``expr`` on top-level occurrences of the infix operator
+    ``op`` (depth-aware: operators inside (), [], {} or "..." are not top
+    level). Returns None when ``op`` does not occur at top level. Callers
+    must check longer operators first (``<=>`` before ``=>``)."""
+    parts: list[str] = []
+    depth = 0
+    in_str = False
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_str:
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and expr.startswith(op, i):
+            parts.append(expr[start:i])
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:])
+    if len(parts) == 1:
+        return None
+    return [p.strip() for p in parts]
+
+
+def _find_top_level_char(s: str, ch: str) -> int | None:
+    """Index of the first depth-0 occurrence of ``ch`` (or None)."""
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if in_str:
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif depth == 0 and c == ch:
+            return i
+        i += 1
+    return None
+
+
+def _linear_form(expr: str) -> tuple[dict[str, int], int] | None:
+    """Parse a linear integer expression into (variable coefficients,
+    constant). Accepted grammar (after whitespace removal): terms ``num``,
+    ``var``, ``num*var`` or ``var*num`` joined by ``+``/``-`` with an
+    optional leading unary sign. Anything else (functions, sets, nested
+    arithmetic, parentheses, juxtaposition like ``2x``) returns None — the
+    caller must then treat the expression as not linear."""
+    s = re.sub(r"\s+", "", _strip_comments(expr))
+    if not s:
+        return None
+    coeffs: dict[str, int] = {}
+    const = 0
+    i = 0
+    n = len(s)
+    sign = 1
+    if s[i] in "+-":
+        if s[i] == "-":
+            sign = -1
+        i += 1
+    expect_term = True
+    while i < n:
+        if expect_term:
+            m = re.match(r"(\d+)\*([A-Za-z_]\w*)", s[i:])
+            if m:
+                coeffs[m.group(2)] = coeffs.get(m.group(2), 0) + sign * int(m.group(1))
+                i += m.end()
+                expect_term = False
+                continue
+            m = re.match(r"([A-Za-z_]\w*)\*(\d+)", s[i:])
+            if m:
+                coeffs[m.group(1)] = coeffs.get(m.group(1), 0) + sign * int(m.group(2))
+                i += m.end()
+                expect_term = False
+                continue
+            m = re.match(r"\d+", s[i:])
+            if m:
+                const += sign * int(m.group(0))
+                i += m.end()
+                expect_term = False
+                continue
+            m = re.match(r"[A-Za-z_]\w*", s[i:])
+            if m:
+                coeffs[m.group(0)] = coeffs.get(m.group(0), 0) + sign
+                i += m.end()
+                expect_term = False
+                continue
+            return None
+        else:
+            if s[i] == "+":
+                sign = 1
+                i += 1
+                expect_term = True
+            elif s[i] == "-":
+                sign = -1
+                i += 1
+                expect_term = True
+            else:
+                return None
+    return coeffs, const
+
+
+def _linear_diff(left: str, right: str) -> tuple[dict[str, int], int] | None:
+    """(coefficients, constant) of ``left - right`` when both sides are
+    linear; None otherwise."""
+    lf = _linear_form(left)
+    rf = _linear_form(right)
+    if lf is None or rf is None:
+        return None
+    lc, lk = lf
+    rc, rk = rf
+    diff = dict(lc)
+    for k, v in rc.items():
+        diff[k] = diff.get(k, 0) - v
+    return diff, lk - rk
+
+
+def _implies_class(a: str, b: str) -> str:
+    if a == "true":
+        return b
+    if a == "false":
+        return "true"
+    if b == "true":
+        return "true"
+    return "unknown"
+
+
+def _fold_and(parts: list[str]) -> str:
+    classes = [_bool_class(p) for p in parts]
+    if all(c == "true" for c in classes):
+        return "true"
+    if any(c == "false" for c in classes):
+        return "false"
+    return "unknown"
+
+
+def _fold_or(parts: list[str]) -> str:
+    classes = [_bool_class(p) for p in parts]
+    if any(c == "true" for c in classes):
+        return "true"
+    if all(c == "false" for c in classes):
+        return "false"
+    return "unknown"
+
+
+def _fold_implies(parts: list[str]) -> str:
+    if len(parts) == 2 and _norm(parts[0]) == _norm(parts[1]):
+        return "true"  # P => P
+    classes = [_bool_class(p) for p in parts]
+    # TLA+ '=>' is right-associative: a => b => c == a => (b => c)
+    acc = classes[-1]
+    for c in reversed(classes[:-1]):
+        acc = _implies_class(c, acc)
+    return acc
+
+
+def _fold_iff(parts: list[str]) -> str:
+    if len(parts) == 2 and _norm(parts[0]) == _norm(parts[1]):
+        return "true"  # P <=> P
+    classes = [_bool_class(p) for p in parts]
+    acc = classes[0]
+    for c in classes[1:]:
+        if acc == "unknown" or c == "unknown":
+            acc = "unknown"
+        elif acc == c:
+            acc = "true"
+        else:
+            acc = "false"
+    return acc
+
+
+# Reflexive operators: identical operands make the whole formula true.
+_REFLEXIVE_OPS = ("=", "<=>", "<=", ">=", "\\subseteq", "\\supseteq", "=>")
+# Irreflexive operators: identical operands make it false.
+_IRREFLEXIVE_OPS = ("<", ">")
+
+
+def _classify_comparison(left: str, op: str, right: str) -> str:
+    l = _strip_comments(left).strip()
+    r = _strip_comments(right).strip()
+    if _norm(l) == _norm(r):
+        if op in _REFLEXIVE_OPS:
+            return "true"
+        if op in _IRREFLEXIVE_OPS:
+            return "false"
+    diff = _linear_diff(l, r)
+    if diff is None:
+        return "unknown"
+    coeffs, const = diff
+    depends = any(v != 0 for v in coeffs.values())
+    if op == "=":
+        if not depends:
+            return "true" if const == 0 else "false"
+        return "unknown"  # depends on a variable's value -> falsifiable
+    if op == "#":
+        if not depends:
+            return "false" if const == 0 else "true"
+        return "unknown"
+    if op in ("<", "<=", ">", ">="):
+        # Evaluate D <op> 0 where D = left - right.
+        if not depends:
+            if op == "<":
+                return "true" if const < 0 else "false"
+            if op == "<=":
+                return "true" if const <= 0 else "false"
+            if op == ">":
+                return "true" if const > 0 else "false"
+            return "true" if const >= 0 else "false"
+        return "unknown"  # depends on a variable's value -> falsifiable
+    return "unknown"
+
+
+def _bool_class(expr: str) -> str:
+    """Classify a TLA+ boolean expression as provably ``"true"``, provably
+    ``"false"``, or ``"unknown"``. Sound and partial: only the structural
+    rules below decide; ``"unknown"`` is the honest answer for everything
+    else — it never means "probably true"."""
+    e = _strip_outer_parens(_strip_comments(expr).strip())
+    if not e:
+        return "unknown"
+    if e == "TRUE":
+        return "true"
+    if e == "FALSE":
+        return "false"
+    if e.startswith("~"):
+        rest = e[1:].strip()
+        if rest.startswith("("):
+            depth = 0
+            close = -1
+            for i, ch in enumerate(rest):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close = i
+                        break
+            if close == len(rest) - 1:
+                inner = _bool_class(rest[1:-1])
+                return {"true": "false", "false": "true"}.get(inner, "unknown")
+        return "unknown"
+    # Universal quantifier: \A x \in S : B — true when B is provably true.
+    m = re.match(r"\\[Aa]{1,2}\s+[A-Za-z_]\w*\s+\\in\s+", e)
+    if m:
+        body = e[m.end():]
+        colon = _find_top_level_char(body, ":")
+        if colon is not None and _bool_class(body[colon + 1:]) == "true":
+            return "true"
+        return "unknown"
+    if re.match(r"\\[Ee]{1,2}\s+", e):
+        return "unknown"  # existential: depends on the set's values
+    if e.startswith("LET ") or e.startswith("CHOOSE"):
+        return "unknown"
+    # Boolean structure (longest operators first).
+    for op, folder in (
+        ("<=>", _fold_iff),
+        ("/\\", _fold_and),
+        ("\\/", _fold_or),
+        ("=>", _fold_implies),
+    ):
+        parts = _split_top_level(e, op)
+        if parts is not None:
+            return folder(parts)
+    # Arithmetic comparisons.
+    for op in ("<=", ">=", "=", "#", "<", ">"):
+        parts = _split_top_level(e, op)
+        if parts is not None:
+            return _classify_comparison(parts[0], op, parts[1])
+    # Set comparisons: reflexive inclusion is provable; anything else is not.
+    for op in ("\\subseteq", "\\supseteq"):
+        parts = _split_top_level(e, op)
+        if parts is not None and _norm(parts[0]) == _norm(parts[1]):
+            return "true"
+    return "unknown"
+
+
+def _comparison_depends_on_variable(expr: str) -> bool:
+    """True when a top-level arithmetic comparison's truth depends on a
+    variable's value (its linear difference has a nonzero coefficient)."""
+    e = _strip_outer_parens(_strip_comments(expr).strip())
+    for op in ("<=", ">=", "=", "#", "<", ">"):
+        parts = _split_top_level(e, op)
+        if parts is None:
+            continue
+        diff = _linear_diff(parts[0], parts[1])
+        if diff is None:
+            return False
+        return any(v != 0 for v in diff[0].values())
+    return False
+
+
+def _can_be_false(expr: str) -> bool:
+    """Sound structural evidence that ``expr`` can be false in some
+    type-correct state. True only when one of the rules below proves it;
+    False means "not established by these rules", NOT "provably never
+    false"."""
+    e = _strip_outer_parens(_strip_comments(expr).strip())
+    if not e:
+        return False
+    if e == "FALSE":
+        return True
+    if _bool_class(e) == "false":
+        return True  # false in every state, hence in some state
+    if e.startswith("~"):
+        return False  # ~A is false iff A is true — not decided here
+    parts = _split_top_level(e, "/\\")
+    if parts is not None:
+        # A conjunction is false as soon as one conjunct is false.
+        return any(_can_be_false(p) for p in parts)
+    return _comparison_depends_on_variable(e)
+
+
+def invariant_falsifiability(tla: str, name: str) -> str:
+    """Can the named invariant be false in some type-correct state?
+
+    Returns ``"falsifiable"``, ``"tautology"`` (provably true in every
+    state — can never be false) or ``"undecided"`` (these tools cannot
+    establish falsifiability; a passing check on such an invariant must
+    not be presented as "no violation" without saying so).
+    """
+    body = _invariant_body(tla, name)
+    if body is None:
+        return "undecided"
+    e = _strip_outer_parens(_strip_comments(body).strip())
+    cls = _bool_class(e)
+    if cls == "true":
+        return "tautology"
+    if cls == "false":
+        return "falsifiable"  # false in every state, hence in some state
+    if _can_be_false(e):
+        return "falsifiable"
+    return "undecided"
+
+
+def _tautology_problems(tla: str, invariant_names: list[str]) -> list[str]:
+    """Invariants that are provably true in every state can never be
+    violated: a TLC pass on them proves nothing (review finding 5).
+    Reject them at validation so the feedback loop asks for a property
+    that can be false. Sound: only provable tautologies are flagged."""
+    problems: list[str] = []
+    if not tla:
+        return problems
+    for name in invariant_names:
+        body = _invariant_body(tla, name)
+        if body and _bool_class(body) == "true":
+            problems.append(
+                f"invariant '{name}' is a tautology — it is true in every "
+                "state, so it can never be violated and the check would prove "
+                "nothing; state a property that can be false in some state "
+                "(e.g. a bound on a variable, a membership or ordering claim)"
+            )
+    return problems
+
+
 def _validate_structure(
     payload: object, module_name: str, invariant_names: list[str]
 ) -> tuple[list[str], list[str]]:
@@ -336,6 +767,7 @@ def _validate_structure(
     problems = problems + inv_problems
     problems = problems + _validate_assumptions(payload)
     problems = problems + _empty_set_invariant_problems(tla, invariant_names)
+    problems = problems + _tautology_problems(tla, invariant_names)
     return problems, defined
 
 

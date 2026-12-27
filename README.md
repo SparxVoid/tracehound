@@ -70,7 +70,11 @@ reported as **inconclusive** — never as "no violation" — and the reason is
 fed back to the modeler. Invariants quantifying over an always-empty set
 fail validation. A model with **zero invariants** stops with
 **inconclusive**: the spec stage never invents an invariant to have
-something to check. The spec stage lists the **environment assumptions**
+something to check. Every invariant must also be able to be **false** in
+some state: provable tautologies ("x = x", "x <= x") are rejected at
+validation, and a passing check on an invariant whose falsifiability
+cannot be decided is reported as **inconclusive** with the reason — never
+as "no violation". The spec stage lists the **environment assumptions**
 (explicit preconditions on acks, replies, timeouts) next to each
 counterexample trace, and logically identical invariants are merged before
 modeling, so one property is never reported twice.

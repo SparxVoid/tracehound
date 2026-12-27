@@ -29,7 +29,7 @@ from .model import (
     verify_invariants,
 )
 from .repro import ReproError, reproduce
-from .spec import SpecValidationError, build_spec
+from .spec import SpecValidationError, build_spec, invariant_falsifiability
 
 STAGE_MODEL = "model"
 STAGE_SPEC = "spec"
@@ -363,11 +363,45 @@ def run_pipeline(
                 "vacuity_reasons": artifacts.vacuity_reasons,
             }]
         else:
-            findings = [{
-                "kind": "none",
-                "invariant": None,
-                "description": "TLC found no violation of the modeled invariants.",
-            }]
+            # Review finding 5: a "none" verdict additionally requires that
+            # every checked invariant CAN be false in some type-correct
+            # state. Tautologies never reach here (validation rejects
+            # them); when falsifiability cannot be decided, say so — never
+            # "no violation".
+            undecided: list[str] = []
+            for r in artifacts.invariant_results:
+                fname = r.get("name")
+                if not fname:
+                    continue
+                verdict = invariant_falsifiability(artifacts.tla, fname)
+                if verdict == "tautology":
+                    undecided.append(
+                        f"invariant '{fname}' is a tautology — it can never be "
+                        "false, so its pass proves nothing"
+                    )
+                elif verdict == "undecided":
+                    undecided.append(
+                        f"could not establish that invariant '{fname}' can be "
+                        "false in some type-correct state — falsifiability is "
+                        "not decidable with the available tooling"
+                    )
+            if undecided:
+                findings = [{
+                    "kind": "inconclusive",
+                    "invariant": None,
+                    "description": (
+                        "The model check was inconclusive: no valid verdict on "
+                        "the invariants could be produced — this is never 'no "
+                        "violation'."
+                    ),
+                    "vacuity_reasons": undecided,
+                }]
+            else:
+                findings = [{
+                    "kind": "none",
+                    "invariant": None,
+                    "description": "TLC found no violation of the modeled invariants.",
+                }]
     if repro_statuses:
         stage.update(
             status="ok" if "error" not in repro_statuses else "error",

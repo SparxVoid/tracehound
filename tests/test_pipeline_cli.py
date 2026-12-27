@@ -249,6 +249,100 @@ def test_zero_invariant_run_is_inconclusive(tmp_path, monkeypatch):
     assert {c["purpose"] for c in calls} == {"model"}
 
 
+# --- regression (review finding 5): falsifiability gate on "none" -----------
+
+ACK_SUBSET_SOURCE = """\
+\"\"\"Ack module.
+
+REQUIREMENT: an ack only acknowledges a message that was sent.
+\"\"\"
+MsgIds = {1, 2}
+sent = set()
+acked = set()
+
+
+def send(mid):
+    sent.add(mid)
+
+
+def ack(mid):
+    if mid in sent:
+        acked.add(mid)
+"""
+
+ACK_SUBSET_MODEL = {
+    "states": [
+        {"name": "sent", "description": "Messages that were sent.",
+         "citations": [{"start_line": 6, "end_line": 6}]},
+        {"name": "acked", "description": "Messages acknowledged.",
+         "citations": [{"start_line": 7, "end_line": 7}]},
+    ],
+    "events": [
+        {"name": "send", "description": "Sends a message id.",
+         "citations": [{"start_line": 10, "end_line": 11}]},
+        {"name": "ack", "description": "Acknowledges a message id.",
+         "citations": [{"start_line": 14, "end_line": 16}]},
+    ],
+    "invariants": [
+        {"name": "ack_subset",
+         "description": "an ack only acknowledges a message that was sent",
+         "citations": [{"start_line": 3, "end_line": 3}]},
+    ],
+    "notes": "",
+}
+
+# acked \subseteq sent is preserved by the spec (Ack requires id \in sent),
+# so TLC passes non-vacuously — but the falsifiability of a set-inclusion
+# claim cannot be decided with the available tooling: the run must say so,
+# never claim "no violation".
+ACK_SUBSET_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE sent, acked
+MsgIds == 1 .. 2
+Init == /\\ sent = {}
+        /\\ acked = {}
+Send(id) == /\\ id \\in MsgIds
+            /\\ sent' = sent \\cup {id}
+            /\\ UNCHANGED acked
+Ack(id) == /\\ id \\in sent
+           /\\ acked' = acked \\cup {id}
+           /\\ UNCHANGED sent
+Next == \\E id \\in MsgIds : (Send(id) \\/ Ack(id))
+Spec == Init /\\ [][Next]_<<sent, acked>>
+ack_subset == acked \\subseteq sent
+====
+"""
+
+
+def test_undecidable_falsifiability_blocks_none_verdict(tmp_path, monkeypatch):
+    """Regression (review finding 5): a passing check on an invariant whose
+    falsifiability cannot be decided (acked \\subseteq sent) is reported as
+    INCONCLUSIVE with the reason — never as 'NO VIOLATION FOUND'."""
+    source = _write_source(tmp_path, ACK_SUBSET_SOURCE)
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(ACK_SUBSET_MODEL),
+        VERIFY_ACCEPT,
+        json.dumps({
+            "tla": ACK_SUBSET_TLA,
+            "cfg": "SPECIFICATION Spec\nINVARIANT ack_subset\n",
+            "assumptions": [],
+        }),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = _run_dir(runs_dir)
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["finding"]["kind"] == "inconclusive"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "INCONCLUSIVE" in report
+    assert "NO VIOLATION FOUND" not in report
+    assert "falsifiability" in report
+
+
 def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
     source = _write_source(tmp_path, FIXED_SOURCE)
     runs_dir = tmp_path / "runs"
