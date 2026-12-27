@@ -1,0 +1,42 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 128 and seed 3826304717928032954 with 1 worker on 20 cores with 12402MB heap and 64MB offheap memory [pid: 8] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\Users\User\AppData\Local\Temp\tlcrec\BadToy.tla
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\Integers.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\_TLCTrace.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\Naturals.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\TLC.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\TLCExt.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\Sequences.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-16146718002976310541\FiniteSets.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module BadToy
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module BadToy
+Starting... (2026-12-27 01:20:39)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-27 01:20:39.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Next line 5, col 9 to line 5, col 39 of module BadToy>
+x = 1
+
+State 3: <Next line 5, col 9 to line 5, col 39 of module BadToy>
+x = 2
+
+State 4: <Next line 5, col 9 to line 5, col 39 of module BadToy>
+x = 3
+
+4 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in 00s at (2026-12-27 01:20:39)
+Trace exploration spec path: .\BadToy_TTrace_1798330839.tla

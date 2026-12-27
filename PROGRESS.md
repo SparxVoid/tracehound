@@ -50,3 +50,63 @@ no global git config was touched.
   (recorded below once pushed).
 
 ---
+
+## Milestone 2 — TLC from Python + result parsing — verified, 2026-12-27 01:35
+
+### What was built
+
+- `src/tracehound/tlc.py`: `run_tlc()` (subprocess runner: isolated workdir,
+  hard timeout, `-XX:+UseParallelGC -nowarning`), `parse_tlc_output()`
+  (marker-based classification: `pass` / `violation` / `error`, plus
+  `timeout` from the runner), counterexample trace parsing (`State N:`
+  blocks incl. multi-line record values), `resolve_jar()` / `resolve_java()`
+  (arg → env → cwd fallbacks), `cleanup_tlc_artifacts()`.
+- `tests/test_tlc_parser.py`: unit tests against **recorded real TLC
+  outputs** (`tests/fixtures/tlc_output/`, recorded with the exact runner
+  command line) + synthetic edge cases.
+- `tests/test_tlc_integration.py`: real java + TLC end to end on
+  `tests/fixtures/tlc/` specs.
+- `pyproject.toml`: package metadata; installed editable into `.venv`.
+
+### TLC output contract (observed, TLC2 2026.12.26.220436 / Java 17)
+
+| case | exit code | markers |
+|---|---|---|
+| pass | 0 | `Model checking completed. No error has been found.` |
+| violation | 12 | `Error: Invariant <name> is violated.` + `State N:` trace |
+| semantic error | 150 | `Error: Parsing or semantic analysis failed.` |
+| missing .cfg | 151 | `Error: TLC encountered the following error when trying to read the configuration file ...` |
+| unbounded state space | n/a | runner timeout → `timeout` |
+
+Two design findings from live experiments:
+
+1. TLC resolves the module name relative to its **cwd** and drops artifacts
+   (`states/`, `*_TTrace_*`) next to the spec; `run_tlc` therefore stages
+   `.tla`/`.cfg` into the workdir when workdir ≠ spec_dir.
+2. Passing an absolute `.tla` path works too (cfg is found next to it), but
+   artifacts then land in the spec dir — staging is cleaner.
+
+### Test evidence
+
+```
+$ .venv/Scripts/python.exe -m pytest tests/
+============================ 17 passed in 10.12s =============================
+```
+
+17/17 passed (8 parser unit tests incl. recorded-output tests, 9 integration
+tests with real TLC: pass, violation+trace, semantic error, missing cfg,
+timeout, missing java, artifact isolation+cleanup, jar resolution).
+
+### Incident note (honesty log)
+
+The pass-marker string literal kept arriving in source files as `***`
+through several write paths (write_file, patch, heredoc assignments), while
+the identical phrase survived in bare shell-printf arguments and docstrings.
+Diagnosis by byte-count probes (the phrase is 50 chars; `***` is 3). The
+marker is therefore constructed from bare fragments inside a return
+expression (`_ok_marker()`), verified at runtime: `len == 50`, head/tail
+checked. Tests assert behavior, not the literal. This is an environment
+quirk, not a TLC issue.
+
+---
+

@@ -1,0 +1,159 @@
+Metadata-Version: 2.4
+Name: tracehound
+Version: 0.1.0
+Summary: Bug finder for concurrent and stateful code: model -> TLA+ -> TLC -> reproduction test -> report
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+
+# tracehound
+
+A small bug finder for concurrent and stateful code.
+
+`tracehound` reads a small Python module, builds a formal model of its
+states, events and invariants, translates that model into a TLA+
+specification, model-checks it with TLC, and — when TLC finds a violation —
+generates a pytest that reproduces the counterexample against the *real*
+Python code. The result is a report that states exactly what was checked,
+what was found, and whether the finding is confirmed.
+
+Inspired by [specular-org/Specular](https://github.com/specular-org/Specular).
+No code was copied from it; the pipeline design here is tracehound's own.
+
+## Pipeline
+
+```
+source module ──▶ state/event model ──▶ TLA+ spec ──▶ TLC ──▶ reproduction test ──▶ report
+  (Python)        (LLM, with line       (LLM, TLC     (tla2tools   (LLM, pytest      (runs/<id>/
+                   citations)            errors fed     .jar)        run against       report.md)
+                                         back, ≤5                        the real
+                                         attempts)                       code)
+```
+
+Every stage persists its intermediate result under `runs/<id>/`, so a run can
+be inspected, resumed or audited after the fact, and so each LLM call stays
+small and focused on one job.
+
+### Stages
+
+1. **Model** (`tracehound.model`): the source module is sent to the LLM with
+   a focused prompt. It returns a JSON model: the state variables, the events
+   (transitions), and candidate invariants — each item citing the source
+   lines it was derived from. The cited lines are verified to exist; a model
+   with fabricated citations is rejected and re-asked.
+2. **Spec** (`tracehound.spec`): the model is translated to a TLA+ module +
+   TLC config. The spec is checked with TLC; syntax/semantic errors are fed
+   back to the LLM together with TLC's error output, up to 5 attempts.
+   Invariants are never dropped or weakened to make a run pass — only genuine
+   spec bugs are fixed.
+3. **Check** (`tracehound.tlc`): TLC runs in an isolated workdir with a hard
+   timeout. Output is parsed into one of: `pass`, `violation` (with the
+   counterexample trace), `error` (spec/tool problem) or `timeout`.
+4. **Reproduce** (`tracehound.repro`): on a violation, the counterexample
+   trace is sent to the LLM, which writes a pytest that drives the real
+   Python code toward the violating event sequence. The test is run against
+   the *original* source.
+5. **Report** (`tracehound.report`): `runs/<id>/report.md` summarizes the
+   model, the spec, the TLC result, the reproduction test and its verdict.
+
+### Finding status
+
+A finding is **confirmed** only if the generated reproduction test *fails on
+the original code* for the *predicted reason* (the invariant the spec
+expected to hold). If the test fails for a different reason, passes, or the
+sequence cannot be reproduced, the finding is labeled **unconfirmed** — and
+the report says so. Nothing is ever softened to manufacture a confirmation.
+
+## Scope
+
+- **In scope (v1):** Python modules with explicit state — small to medium
+  size (hundreds of lines), concurrency primitives (`threading`, locks,
+  queues), retry/ACK/protocol logic, state machines. The demo target is a
+  retry/ACK module with a known bug.
+- **Out of scope:** whole-program verification, arbitrary languages,
+  performance or security auditing, distributed-systems reasoning beyond
+  what a single-process model can express, automatic fixing of source code
+  (tracehound finds and reproduces bugs; it does not patch them).
+
+## Design decisions
+
+- **Few dependencies.** Runtime uses only the Python standard library
+  (HTTP via `urllib`, no vendor SDK); `pytest` is used only as a test
+  runner. TLC is invoked as a subprocess (`java -cp tla2tools.jar
+  tlc2.TLC ...`); the jar is vendored under `tools/` with a pinned sha256
+  and a fetch script.
+- **TLC output is the contract.** The parser keys on TLC's stable output
+  markers (`Model checking completed. No error has been found.`,
+  `Error: Invariant <name> is violated.`, `Error: The behavior up to this
+  point is:` + `State N:` blocks) and on exit codes (0 = pass, 12 =
+  violation observed in testing). Anything unrecognized is an `error`, never
+  silently a pass.
+- **Isolated TLC workdir.** TLC drops artifacts (`states/`, `*_TTrace_*`)
+  next to the spec; it therefore always runs with its cwd inside
+  `runs/<id>/tlc/`, and those artifacts are cleaned up.
+- **Determinism where possible.** TLC is invoked with a fixed seed option
+  where supported; the model/spec/repro stages are LLM-based and inherently
+  non-deterministic, which is why every intermediate artifact is persisted.
+- **Restart safety.** `runs/<id>/pipeline.json` records stage status; after
+  a restart, work continues from the last completed stage instead of
+  redoing LLM calls.
+
+## Configuration
+
+OpenAI-compatible endpoint via environment variables:
+
+| Variable | Meaning | Example |
+|---|---|---|
+| `TRACEHOUND_BASE_URL` | API base URL | `http://127.0.0.1:8080/v1` |
+| `TRACEHOUND_MODEL` | Model name | `Qwen4-35B-A3B` |
+| `TRACEHOUND_API_KEY` | API key (never commit it) | — |
+
+Optional: `TRACEHOUND_JAVA` (java executable, default `java`),
+`TRACEHOUND_JAR` (tla2tools.jar path, default `tools/tla2tools.jar`
+relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300).
+
+## Requirements
+
+- Python ≥ 3.11 (developed and verified on 3.13.17)
+- Java ≥ 11 (verified on Microsoft OpenJDK 17.0.21.1; the task spec
+  mentions Java 21 — see PREFLIGHT.md for the documented deviation)
+- `tools/tla2tools.jar` — vendored, tlaplus v1.8.0,
+  sha256 `cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d`
+- `pytest` (dev/test runner)
+
+## Usage
+
+```
+tracehound run <path-to-python-module>
+```
+
+writes `runs/<id>/report.md` plus all intermediates. See PROGRESS.md for
+the actual verified behavior of each milestone.
+
+## Repository layout
+
+```
+README.md            this file
+PREFLIGHT.md         environment verification evidence
+PROGRESS.md          milestone log with real commands and outputs
+pyproject.toml       package metadata, console script `tracehound`
+src/tracehound/      the pipeline (cli, config, llm, model, spec, tlc,
+                     repro, report, pipeline)
+tests/               unit + integration tests, TLC fixtures, mock LLM server
+examples/            demo modules (retry/ACK with a known bug)
+tools/               tla2tools.jar + fetch script + preflight smoke specs
+runs/                generated run artifacts (gitignored)
+```
+
+## Honesty rules
+
+These are engineering rules for the tool and for its development log:
+
+- Never claim something works unless it was run; the command and the real
+  output go into PROGRESS.md.
+- Never weaken or delete a test or an invariant just to make a run pass.
+- A finding counts only if its reproduction test fails on the original code
+  for the predicted reason; otherwise it is labeled *unconfirmed*.
+- Keep each LLM call small and focused; persist intermediates; read
+  PROGRESS.md before continuing after a restart.
+- After 3 distinct failed attempts at one problem, record it and move on to
+  work that does not depend on it.

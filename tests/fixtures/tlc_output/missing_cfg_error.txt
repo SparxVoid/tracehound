@@ -1,0 +1,4 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 55 and seed 8778615823246115681 with 1 worker on 20 cores with 12402MB heap and 64MB offheap memory [pid: 36152] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Error: TLC encountered the following error when trying to read the configuration file NoCfg.cfg:
+File not found.
