@@ -1,7 +1,7 @@
 """Pipeline orchestration: source module -> runs/<id>/ artifacts + report.
 
 Every stage persists its intermediates under ``runs/<id>/`` so runs can be
-inspected, audited and resumed after a restart. A report is always written,
+inspected and audited after the fact. A report is always written,
 even when a stage fails — the report then states exactly what failed.
 
 ``pipeline.json`` never contains secrets (no API key; only base URL/model

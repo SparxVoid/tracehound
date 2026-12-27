@@ -20,7 +20,7 @@ source module ──▶ state/event model ──▶ TLA+ spec ──▶ TLC ─�
 ```
 
 Every stage persists its intermediate result under `runs/<id>/`, so a run can
-be inspected, resumed or audited after the fact, and so each LLM call stays
+be inspected or audited after the fact, and so each LLM call stays
 small and focused on one job.
 
 ### Stages
@@ -131,12 +131,15 @@ contract.
   reach the LLM-written test code. This is **not a sandbox** — the child
   still has full filesystem and network access — so only trusted source
   files should be analyzed.
-- **Determinism where possible.** TLC is invoked with a fixed seed option
-  where supported; the model/spec/repro stages are LLM-based and inherently
-  non-deterministic, which is why every intermediate artifact is persisted.
-- **Restart safety.** `runs/<id>/pipeline.json` records stage status; after
-  a restart, work continues from the last completed stage instead of
-  redoing LLM calls.
+- **Determinism where possible.** TLC runs are not seeded by tracehound
+  (TLC picks a random seed); the model/spec/repro stages are LLM-based and
+  inherently non-deterministic, which is why every intermediate artifact is
+  persisted and every verdict is re-derivable from the recorded spec and
+  trace.
+- **Run records, not resume.** `runs/<id>/pipeline.json` records stage
+  status for inspection; runs are **not** resumable — a new run re-runs
+  every stage from scratch. (Read PROGRESS.md before continuing after a
+  restart, per the honesty rules below.)
 
 ## Configuration
 

@@ -378,6 +378,17 @@ def test_cli_missing_file(tmp_path, monkeypatch):
     assert exit_code == 2
 
 
+def test_readme_does_not_claim_nonexistent_features():
+    """Regression (review finding 7): the README must not claim features
+    that do not exist — a fixed TLC seed option, or resume-after-restart
+    ('work continues from the last completed stage'). Documenting
+    nonexistent behavior is a trust defect given the repo's honesty rules."""
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "fixed seed" not in readme
+    assert "work continues from the last completed stage" not in readme
+    assert "resumed or audited" not in readme
+
+
 # --- regression (review finding 3): pytest dependency + startup check -------
 
 def test_pytest_declared_as_dependency():
