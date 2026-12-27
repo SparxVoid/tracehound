@@ -256,8 +256,8 @@ def run_pipeline(
     # --- Stage 3: findings (one per violated invariant) ----------------------
     # Each invariant was checked in its own TLC run, so every violation is
     # reported on its own terms. A grounded violation gets a reproduction
-    # test (confirmed only when the test fails for the predicted reason);
-    # an ungrounded one is an observation, never a confirmed bug.
+    # plan (confirmed only when the harness ran every step and the check was
+    # false); an ungrounded one is an observation, never a confirmed bug.
     stage = {"status": "skipped"}
     record.stages[STAGE_REPRO] = stage
     violations = [r for r in artifacts.invariant_results if r["status"] == "violation"]
@@ -290,13 +290,12 @@ def run_pipeline(
                 )
                 if record.repro_result is None:
                     record.repro_result = result
-                (repro_dir / "test_repro.py").write_text(result.test_code, encoding="utf-8")
                 (repro_dir / "repro.json").write_text(
                     json.dumps(result.to_dict(), indent=2), encoding="utf-8"
                 )
-                if result.pytest_output:
-                    (repro_dir / "pytest_output.txt").write_text(
-                        result.pytest_output, encoding="utf-8"
+                if result.exec_output:
+                    (repro_dir / "repro_output.txt").write_text(
+                        result.exec_output, encoding="utf-8"
                     )
                 repro_statuses.append(result.status)
                 findings.append({
@@ -308,12 +307,13 @@ def run_pipeline(
                     "repro": {
                         "status": result.status,
                         "attempts": result.attempts,
-                        "pytest_exit": result.pytest_exit,
-                        "test_code": result.test_code,
-                        "pytest_tail": (result.pytest_output or "").strip().splitlines()[-25:],
+                        "plan": result.plan,
+                        "plan_text": result.plan_text,
+                        "check_value": result.check_value,
+                        "step_log": result.step_log,
+                        "exec_exit": result.exec_exit,
+                        "exec_tail": (result.exec_output or "").strip().splitlines()[-25:],
                         "problems": result.problems,
-                        "calls": result.calls,
-                        "tampering": result.tampering,
                     },
                 })
             except BudgetExceeded:

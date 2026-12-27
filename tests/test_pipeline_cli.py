@@ -80,27 +80,27 @@ Init == retries = 0
 Send == retries' = IF retries < 5 THEN retries + 1 ELSE retries
 Next == Send
 Spec == Init /\\ [][Next]_retries
-success_bound == retries <= 2
+success_bound == retries <= 3
 ====
 """
 
-PASSING_TLA = VIOLATING_TLA.replace("retries <= 2", "retries <= 5")
+PASSING_TLA = VIOLATING_TLA.replace("retries <= 3", "retries <= 5")
 
 CFG = "SPECIFICATION Spec\nINVARIANT success_bound\n"
 
-REPRO_TEST = (
-    "import retry_counter\n"
-    "\n"
-    "\n"
-    "def test_repro_success_bound():\n"
-    "    retry_counter.reset()\n"
-    "    results = [retry_counter.send() for _ in range(5)]\n"
-    "    successes = sum(1 for r in results if r)\n"
-    "    if not successes <= retry_counter.MAX_RETRIES:\n"
-    "        raise AssertionError(\n"
-    '            f"INVARIANT VIOLATED: success_bound - at most MAX_RETRIES sends succeed, got {successes}"\n'
-    "        )\n"
-)
+# The reproduction plan the mock LLM returns for the retry_counter module: four
+# send() steps (matching the trace's four Send actions) and the invariant check
+# "not all four sends succeeded". The harness executes it; confirmed only when
+# the check is false on the original code.
+REPRO_PLAN = {
+    "steps": [
+        {"method": "send", "args": [], "result": "r1"},
+        {"method": "send", "args": [], "result": "r2"},
+        {"method": "send", "args": [], "result": "r3"},
+        {"method": "send", "args": [], "result": "r4"},
+    ],
+    "check": "not (r1 and r2 and r3 and r4)",
+}
 
 
 def _write_source(tmp_path: Path, source: str) -> Path:
@@ -128,7 +128,7 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,  # adversarial grounding check for success_bound
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
-        json.dumps({"test_code": REPRO_TEST}),
+        json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -143,7 +143,7 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
     assert (run_dir / "spec" / "Model.cfg").read_text(encoding="utf-8") == CFG
     # repro lives under repro/<invariant>/ now (one dir per violated invariant)
     assert (run_dir / "repro" / "success_bound" / "test_repro.py").is_file()
-    assert (run_dir / "repro" / "success_bound" / "pytest_output.txt").is_file()
+    assert (run_dir / "repro" / "success_bound" / "repro_output.txt").is_file()
     # pipeline record
     record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
     assert record["stages"]["model"]["status"] == "ok"
@@ -350,7 +350,7 @@ def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
-        json.dumps({"test_code": REPRO_TEST}),
+        json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -435,7 +435,7 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
-        json.dumps({"test_code": REPRO_TEST}),
+        json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -497,19 +497,20 @@ upper_bound == x <= 2
 
 TWO_INV_CFG = "SPECIFICATION Spec\nINVARIANT non_negative\nINVARIANT upper_bound\n"
 
-REPRO_TWO_INV = (
-    "import counter\n"
-    "\n"
-    "\n"
-    "def test_repro_upper_bound():\n"
-    "    x = 0\n"
-    "    for _ in range(4):\n"
-    "        x = counter.bump(x)\n"
-    "    if not x <= 2:\n"
-    "        raise AssertionError(\n"
-    '            f"INVARIANT VIOLATED: upper_bound - counter <= 2, got {x}"\n'
-    "        )\n"
-)
+
+def _bump_plan(n: int, check: str) -> dict:
+    """A plan driving the stateless ``bump(state)`` function n times, chaining
+    each result into the next call. The trace's 'Step' actions have no method
+    counterpart (the module method is ``bump``), so the action-order gate
+    enforces the step count."""
+    steps = [{"method": "bump", "args": [0], "result": "x1"}]
+    for i in range(2, n + 1):
+        steps.append({"method": "bump", "args": [{"ref": f"x{i - 1}"}], "result": f"x{i}"})
+    return {"steps": steps, "check": check}
+
+
+# upper_bound (counter <= 2) is violated at x = 3: three bump() steps.
+REPRO_TWO_INV = _bump_plan(3, "x3 <= 2")
 
 
 def test_report_names_violated_invariant(tmp_path, monkeypatch):
@@ -525,7 +526,7 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
         VERIFY_ACCEPT,  # non_negative
         VERIFY_ACCEPT,  # upper_bound
         json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": []}),
-        json.dumps({"test_code": REPRO_TWO_INV}),
+        json.dumps(REPRO_TWO_INV),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -592,19 +593,8 @@ invented == x <= 5
 
 MIXED_CFG = "SPECIFICATION Spec\nINVARIANT upper_seven\nINVARIANT invented\n"
 
-REPRO_MIXED = (
-    "import unground_counter\n"
-    "\n"
-    "\n"
-    "def test_repro_upper_seven():\n"
-    "    x = 0\n"
-    "    for _ in range(9):\n"
-    "        x = unground_counter.bump(x)\n"
-    "    if not x <= 7:\n"
-    "        raise AssertionError(\n"
-    '            f"INVARIANT VIOLATED: upper_seven - the counter never exceeds 7, got {x}"\n'
-    "        )\n"
-)
+# upper_seven (counter <= 7) is violated at x = 8: eight bump() steps.
+REPRO_MIXED = _bump_plan(8, "x8 <= 7")
 
 VERIFY_REJECT_INVENTED = json.dumps(
     {"verdict": "reject",
@@ -626,7 +616,7 @@ def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
         VERIFY_ACCEPT,                 # upper_seven: quote states the property
         VERIFY_REJECT_INVENTED,        # invented: quote does NOT state it
         json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG, "assumptions": []}),
-        json.dumps({"test_code": REPRO_MIXED}),
+        json.dumps(REPRO_MIXED),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)

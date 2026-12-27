@@ -2,9 +2,9 @@
 
 The report is the human-facing verdict: what was modeled, whether each
 invariant is grounded in an explicit requirement, what TLC found per
-invariant, and whether a reproduction test confirmed a bug on the original
-code. It is always written, even when stages failed — a failed run gets a
-report that says so.
+invariant, and whether a harness-executed reproduction plan confirmed a bug
+on the original code. It is always written, even when stages failed — a
+failed run gets a report that says so.
 """
 
 from __future__ import annotations
@@ -215,32 +215,38 @@ def _findings_section(record: RunRecord) -> str:
         repro = f.get("repro")
         if repro:
             lines.append(f"- reproduction: **{repro['status']}** "
-                         f"(attempts: {repro['attempts']}, pytest exit: {repro['pytest_exit']})")
+                         f"(attempts: {repro['attempts']}, runner exit: {repro.get('exec_exit')})")
             for p in repro.get("problems", []):
                 lines.append(f"  - {p}")
-            calls = repro.get("calls") or []
-            if calls:
+            check_value = repro.get("check_value")
+            if check_value is not None:
                 lines.append(
-                    "- module calls recorded by the harness before the failure: "
-                    + _summarize_calls(calls)
+                    f"- the harness ran every step and the check evaluated to "
+                    f"**{'false' if check_value is False else 'true'}**"
                 )
-            else:
-                lines.append(
-                    "- module calls recorded by the harness: (none — the test "
-                    "never called the module)"
-                )
-            for t in repro.get("tampering") or []:
-                lines.append(f"- harness: {t}")
-            lines.append("")
-            lines.append("```python")
-            lines.append(repro["test_code"].rstrip())
-            lines.append("```")
-            lines.append("")
-            if repro.get("pytest_tail"):
-                lines.append("pytest output (tail):")
+            plan_text = (repro.get("plan_text") or "").strip()
+            if plan_text:
+                lines.append("- reproduction plan (the harness executed this):")
+                lines.append("")
+                lines.append("```text")
+                for pl in plan_text.splitlines():
+                    lines.append(f"  {pl}")
+                lines.append("```")
+                lines.append("")
+            step_log = repro.get("step_log") or []
+            if step_log:
+                lines.append("- steps the harness executed, in order:")
+                lines.append("")
+                lines.append("```text")
+                for sl in step_log:
+                    lines.append(f"  {sl}")
+                lines.append("```")
+                lines.append("")
+            if repro.get("exec_tail"):
+                lines.append("runner output (tail):")
                 lines.append("")
                 lines.append("```")
-                lines.extend(repro["pytest_tail"])
+                lines.extend(repro["exec_tail"])
                 lines.append("```")
                 lines.append("")
         if f.get("trace"):
@@ -258,17 +264,6 @@ def _findings_section(record: RunRecord) -> str:
                 lines.append(f"- {reason}")
             lines.append("")
     return "\n".join(lines)
-
-
-def _summarize_calls(calls: list[str]) -> str:
-    """Aggregate recorded call labels in first-seen order: "reset, send ×5"."""
-    order: list[str] = []
-    counts: dict[str, int] = {}
-    for c in calls:
-        if c not in counts:
-            order.append(c)
-        counts[c] = counts.get(c, 0) + 1
-    return ", ".join(c if counts[c] == 1 else f"{c} ×{counts[c]}" for c in order)
 
 
 def _stages_section(record: RunRecord) -> str:
@@ -311,21 +306,15 @@ def render_report(record: RunRecord) -> str:
     inv = finding.get("invariant")
     if kind == "confirmed":
         sections.append(
-            f"The invariant `{inv}` is violated on the original code: the generated "
-            "reproduction test fails for the predicted reason."
+            f"The invariant `{inv}` is violated on the original code: the harness "
+            "executed every step of the reproduction plan and the check evaluated "
+            "to false."
         )
-        calls = (finding.get("repro") or {}).get("calls") or []
-        if calls:
-            sections.append("")
-            sections.append(
-                f"The harness recorded {len(calls)} call(s) to the module's functions "
-                f"during the failing test (the marker raise ends the test, so these "
-                f"are the calls made before the failure): {_summarize_calls(calls)}."
-            )
     elif kind == "unconfirmed":
         sections.append(
-            f"The invariant `{inv}` was **not** confirmed: the reproduction test did "
-            "not fail on the original code for the predicted reason (see Findings)."
+            f"The invariant `{inv}` was **not** confirmed: the harness executed "
+            "every step of the reproduction plan and the check evaluated to true "
+            "on the original code (see Findings)."
         )
     elif kind == "observation":
         sections.append(
@@ -346,7 +335,7 @@ def render_report(record: RunRecord) -> str:
             sections.append(f"- {reason}")
     elif kind == "error":
         sections.append(
-            "The reproduction stage could not produce a conclusive test. "
+            "The reproduction stage could not produce a conclusive reproduction. "
             f"Detail: {finding.get('detail', finding.get('problems', 'see stage status'))}"
         )
     n_findings = len(record.findings or [])
@@ -363,15 +352,17 @@ def render_report(record: RunRecord) -> str:
     sections.append(_stages_section(record))
     sections.append(
         "---\n"
-        "_Generated by tracehound. Model, spec and test code are LLM-produced; "
-        "every TLC run and pytest run above was executed for real. "
-        "Invariants are never weakened to make a run pass, and an invariant is "
-        "never reported as confirmed without a verified explicit requirement. "
-        "A CONFIRMED verdict additionally requires that the harness recorded "
-        "calls to the module's functions during the failing test and that the "
-        "test did not replace, patch or assign to the module; even so, this "
-        "cannot prove that the recorded calls correspond to the TLC "
-        "counterexample trace, or that the module was exercised in every "
-        "relevant respect._"
+        "_Generated by tracehound. Model, spec and reproduction plan are "
+        "LLM-produced; every TLC run and every reproduction execution above "
+        "was executed for real. Invariants are never weakened to make a run "
+        "pass, and an invariant is never reported as confirmed without a "
+        "verified explicit requirement. A CONFIRMED verdict requires that the "
+        "harness itself executed every step of the plan — calling only public "
+        "methods of the target module, in the trace's action order — and that "
+        "the allowlisted check evaluated to false on the original code. Even "
+        "so, this cannot prove that the check expression faithfully captures "
+        "the invariant: a wrong check can evaluate to false on correct code. "
+        "It also cannot prove that the module was exercised in every relevant "
+        "respect — only in the ways the plan drives it._"
     )
     return "\n".join(sections) + "\n"

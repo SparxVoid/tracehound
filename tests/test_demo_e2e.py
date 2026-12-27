@@ -1,10 +1,11 @@
 """End-to-end demo run: examples/retry_ack.py through the full pipeline.
 
 The LLM replies are scripted (mock server); the TLA+ spec below is checked
-by REAL TLC and the reproduction test runs under REAL pytest against the
-real demo module. Expected outcome: the known bug (duplicate send survives
-ack) is modelled, TLC finds the violation, the repro test fails on the
-original code for the predicted reason -> CONFIRMED.
+by REAL TLC and the reproduction plan is executed by the REAL harness
+under REAL pytest against the real demo module. Expected outcome: the known
+bug (duplicate send survives ack) is modelled, TLC finds the violation, the
+harness runs the plan and the check is false on the original code ->
+CONFIRMED.
 """
 
 from __future__ import annotations
@@ -110,20 +111,20 @@ acked_not_pending == \\A id \\in MsgIds : id \\in acked => ~Contains(buffer, id)
 
 CFG = "SPECIFICATION Spec\nINVARIANT acked_not_pending\n"
 
-REPRO_TEST = (
-    "from retry_ack import RetryBuffer\n"
-    "\n"
-    "\n"
-    "def test_repro_acked_not_pending():\n"
-    "    rb = RetryBuffer()\n"
-    "    rb.send('a')\n"
-    "    rb.send('a')  # duplicate send — the known bug\n"
-    "    rb.ack('a')\n"
-    "    if rb.has_pending('a'):\n"
-    "        raise AssertionError(\n"
-    '            "INVARIANT VIOLATED: acked_not_pending - an acked message must never remain in the buffer"\n'
-    "        )\n"
-)
+# The reproduction plan the mock LLM returns: instantiate RetryBuffer, drive
+# the known-bug sequence send(a), send(a), ack(a), and check that the acked id
+# is no longer buffered. The harness executes it; the trace's first two states
+# are labelled 'Next' (no method counterpart -> wildcard) and the third is
+# 'Ack' (enforced). Confirmed because the check is false on the original code.
+REPRO_PLAN = {
+    "setup": {"class": "RetryBuffer", "args": []},
+    "steps": [
+        {"method": "send", "args": ["a"]},
+        {"method": "send", "args": ["a"]},
+        {"method": "ack", "args": ["a"]},
+    ],
+    "check": "'a' not in obj.buffer",
+}
 
 
 def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
@@ -138,7 +139,7 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
                         "sent and is not yet acknowledged (Ack is guarded by the "
                         "buffer state, never spontaneous)",
                     ]}),
-        json.dumps({"test_code": REPRO_TEST}),
+        json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
         monkeypatch.setenv("TRACEHOUND_BASE_URL", srv.base_url)
@@ -173,8 +174,14 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
     assert "CONFIRMED" in report
     assert "acked_not_pending" in report
 
-    pytest_out = (run_dir / "repro" / "acked_not_pending" / "pytest_output.txt").read_text(encoding="utf-8")
-    assert "INVARIANT VIOLATED: acked_not_pending" in pytest_out
+    # the harness executed the plan against the real module (no LLM-authored
+    # test code): the plan and the runner output are recorded, and the report
+    # shows the executed steps and the check in plain text
+    repro_dir = run_dir / "repro" / "acked_not_pending"
+    assert (repro_dir / "plan.json").is_file()
+    assert (repro_dir / "repro_output.txt").is_file()
+    assert "reproduction plan" in report
+    assert "check: 'a' not in obj.buffer" in report
     # environment-event assumptions are listed next to the trace
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "Environment assumptions" in report

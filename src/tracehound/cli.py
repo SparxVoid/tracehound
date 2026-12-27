@@ -30,9 +30,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"tracehound: configuration error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     if not pytest_available():
-        # Review finding 3: the reproduction stage executes the generated
-        # test with pytest; without it every repro run would be a bogus
-        # verdict. Fail fast instead.
+        # Review finding 3: the reproduction stage executes its plan through
+        # a pytest-run harness template; without pytest every repro run
+        # would be a bogus verdict. Fail fast instead.
         print(
             "tracehound: pytest is required but not importable — the "
             "reproduction stage cannot run. Install pytest (it is a declared "
@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="tracehound",
         description="Bug finder for concurrent and stateful code: "
-        "model -> TLA+ -> TLC -> reproduction test -> report.",
+        "model -> TLA+ -> TLC -> reproduction plan -> report.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     run_p = sub.add_parser("run", help="run the pipeline on a Python module")

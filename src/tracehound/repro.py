@@ -1,39 +1,65 @@
-"""Stage: TLC counterexample trace -> pytest that reproduces it on the real code.
+"""Stage: TLC counterexample trace -> a harness-executed reproduction plan.
 
-The LLM writes ONE pytest function that drives the original Python module
-through the event sequence implied by the counterexample trace and ends with
-a distinctive assertion for the violated invariant:
+The LLM no longer writes Python. It returns ONE JSON object — a *plan* — and
+the harness executes it itself against the original module:
 
-    raise AssertionError(f"INVARIANT VIOLATED: <name> - <description>")
+    {
+      "setup": {"class": "<public class>", "args": [<literals>]},   # optional
+      "steps": [{"method": "<public method>", "args": [<arg>], "result": "<opt>"}, ...],
+      "check": "<one boolean expression>"
+    }
 
-The test is executed against the *original* source: the harness conftest
-loads the original file under a safe import name (nothing is copied or
-modified, and the source directory never shadows the stdlib — review
-finding 6). Confirmation rule (from the
-task): a finding counts as **confirmed** only if the test FAILS on the
-original code for the *predicted reason* — i.e. pytest exits non-zero AND
-the failure line (`E ...`) carries the invariant marker. A passing test, or
-a failure for any other reason (import error, exception, different assert),
-is **unconfirmed** and the report says so.
+``setup`` instantiates a public class of the module (the instance is bound to
+``obj``); when it is omitted ``obj`` is the module itself and the steps call
+its public functions. Every ``step`` calls ``obj.<method>(<args>)`` in order —
+only PUBLIC methods of the target module can be called, and an argument is
+either a literal or ``{"ref": "<name>"}`` for the result of an earlier step.
+``check`` is a single boolean expression over the public attributes of ``obj``
+and the step results.
 
-The harness also *earns* the verdict (review finding 1): run_repro_test
-installs a generated conftest.py in the workdir that wraps every function
-of the target module with a call recorder and checks at session end that
-the module was not replaced, patched or assigned to. A failing run with
-the marker is confirmed only when the harness recorded calls to the
-module's functions AND detected no tampering; no recorded calls means no
-confirmation. Validation rejects tests that raise the marker
-unconditionally, that patch/replace the module, or that assign to its
-state instead of calling its functions.
+The harness enforces the plan before it ever runs:
 
-What this still cannot prove: that the recorded calls correspond to the
-TLC counterexample trace (the test may drive the module in a different
-order or with different arguments); that the module was exercised in every
-relevant respect (the recorder only sees calls through the module's
-namespace — exec/ctypes/subprocess side channels are out of scope); or that
-the invariant holds for inputs the trace never produced. CONFIRMED means
-"the real module, driven by harness-recorded calls, failed for the
-predicted reason" — not a proof about untested behaviour.
+- ``setup.class`` / ``step.method`` must be public names that exist on the
+  target; private (underscore) names are rejected.
+- ``step.args`` must be literals or references to earlier step results.
+- ``check`` is parsed and evaluated by a small allowlisted evaluator (see
+  :func:`eval_check`): comparisons, boolean operators, ``len``/``set``/
+  ``all``/``any``, attribute and index reads. No ``eval``, no assignment, no
+  other call, no private attribute.
+- the steps must follow the action order of the TLC counterexample trace: one
+  step per traced action, in the same order.
+
+Execution model: the plan is written to the repro workdir as ``plan.json``
+plus a FIXED harness template (``test_repro.py`` — harness code, not LLM
+code) that loads the ORIGINAL module under a safe import name (review
+finding 6), runs the plan and evaluates the check in a child process with the
+minimal allowlisted environment (review finding 2) and a wall-clock timeout.
+The child writes ``repro_result.json``; the harness reads it for the verdict.
+
+Confirmation rule: a finding counts as **confirmed** only when the harness ran
+EVERY step and the ``check`` evaluated to **false** on the original code. If
+the check evaluated to true the finding is **unconfirmed**. If the plan could
+not be executed to completion (import failure, a step raised, the check could
+not be evaluated, the runner produced no result, or the plan never passed
+validation) the run is an **error** — a run that produced no verdict is never
+reported as 'unconfirmed' (review finding 3).
+
+What this still cannot prove (documented limitation):
+
+- A WRONG CHECK EXPRESSION. The harness verifies the check's *form* (allowlisted
+  operations, references real state) and evaluates it honestly, but it cannot
+  verify that the check *semantically captures the invariant*. A plan whose
+  check is false on correct code — e.g. ``len(obj.effects) > 100`` — would be
+  reported CONFIRMED even though the module is fine. The check is LLM-authored;
+  its correctness against the invariant is the residual trust surface.
+- Action-order enforcement is by name where the TLA+ action labels correspond
+  to public method names. TLC sometimes labels a state with the enclosing
+  action (``Next``) or with a spec-local name that has no method counterpart
+  (``Accept`` for ``receive``); such positions degrade to a step-count check
+  rather than a name check.
+- The module was exercised only in the ways the plan drives it; behaviour the
+  trace never produces is unproven, and the analyzed module is trusted source
+  (it is executed, in a filtered child process, not sandboxed).
 """
 
 from __future__ import annotations
@@ -51,24 +77,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .llm import LLMError, LLMClient, extract_json
-from .model import StateModel
 from .tlc import TraceState
 
 MAX_REPRO_ATTEMPTS = 3
 DEFAULT_REPRO_TIMEOUT_S = 60.0
-MARKER_PREFIX = "INVARIANT VIOLATED:"
 
-# Environment variables passed through to the pytest child process (review
-# finding 2). The generated test is LLM-written code executing on the user's
-# machine; the child gets a minimal allowlisted environment so that secrets
-# in the parent environment (TRACEHOUND_API_KEY, cloud credentials, tokens)
-# are never inherited by it.
+# Environment variables passed through to the child process that executes the
+# plan (review finding 2). The analyzed module's code runs in that child; the
+# child gets a minimal allowlisted environment so that secrets in the parent
+# environment (TRACEHOUND_API_KEY, cloud credentials, tokens) are never
+# inherited by it.
 #
 # This is NOT a sandbox: the child still has full access to the filesystem,
 # the network and the analyzed module. Only trusted source files should be
 # analyzed with tracehound.
 _CHILD_ENV_ALLOWLIST = frozenset({
-    # platform essentials the child interpreter/pytest may need
+    # platform essentials the child interpreter may need
     "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "OS",
     "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
     "PROCESSOR_LEVEL", "PROCESSOR_REVISION",
@@ -83,7 +107,7 @@ _CHILD_ENV_ALLOWLIST = frozenset({
 
 
 def _child_env() -> dict[str, str]:
-    """Build the minimal allowlisted environment for the pytest child.
+    """Build the minimal allowlisted environment for the plan-execution child.
 
     Only variables whose (upper-cased) name is in ``_CHILD_ENV_ALLOWLIST``
     are passed through; everything else — including every ``TRACEHOUND_*``
@@ -103,10 +127,11 @@ def _child_env() -> dict[str, str]:
 def pytest_available() -> bool:
     """True when pytest is importable by the interpreter running tracehound.
 
-    The repro stage executes the generated test with ``python -m pytest``
-    under the same interpreter, so this mirrors what the child can do. A run
-    where the test never executed is an error, never 'unconfirmed' (review
-    finding 3), so both the CLI and the repro stage check this up front.
+    The reproduction stage runs its plan through ``python -m pytest`` (a fixed
+    harness template) under the same interpreter, so this mirrors what the
+    child can do. A run where the plan never executed is an error, never
+    'unconfirmed' (review finding 3), so both the CLI and the repro stage
+    check this up front.
     """
     try:
         return importlib.util.find_spec("pytest") is not None
@@ -114,33 +139,8 @@ def pytest_available() -> bool:
         return False
 
 
-_PYTEST_MISSING_RE = re.compile(r"No module named ['\"]?pytest")
-
-
-def _pytest_failed_to_start(output: str) -> bool:
-    """True when pytest exited without running a test session.
-
-    Review finding 3: a pytest startup failure (e.g. pytest not installed:
-    "No module named pytest") produces no test session output. Classifying
-    that as 'unconfirmed' would be a false verdict — the run produced no
-    verdict at all, which is an error. A real pytest session always renders
-    test-id lines (``::``), section separators (``=====``) or traceback
-    lines (``E ...`` — pytest's own failure rendering); the absence of all
-    of them on a failing exit means the session never started.
-    """
-    if _PYTEST_MISSING_RE.search(output):
-        return True
-    if not output.strip():
-        return True
-    has_session_marker = ("::" in output) or ("=====" in output) or any(
-        line.startswith("E") and line[1:2].isspace()
-        for line in output.splitlines()
-    )
-    return not has_session_marker
-
-
 class ReproError(Exception):
-    """Raised when the reproduction stage cannot produce a runnable test."""
+    """Raised when the reproduction stage cannot produce a runnable plan."""
 
     def __init__(self, problems: list[str], attempts: int) -> None:
         self.problems = problems
@@ -150,98 +150,141 @@ class ReproError(Exception):
 
 @dataclass
 class ReproResult:
-    test_code: str
-    marker: str
-    pytest_exit: int | None = None
-    pytest_output: str = ""
+    plan: dict | None
+    plan_text: str
+    status: str  # confirmed | unconfirmed | error
     confirmed: bool = False
-    status: str = "unconfirmed"  # confirmed | unconfirmed | error
     attempts: int = 0
     problems: list[str] = field(default_factory=list)
     duration_s: float = 0.0
-    # Harness call-recorder evidence (review finding 1): which functions of
-    # the target module actually ran during the test, and any tampering the
-    # harness detected. Empty calls + confirmed=False is the honest state.
-    calls: list[str] = field(default_factory=list)
-    tampering: list[str] = field(default_factory=list)
+    # Harness execution evidence. check_value is the evaluated check (None when
+    # the check never ran); step_log is a human-readable record of the steps
+    # the harness actually executed, in order.
+    check_value: bool | None = None
+    step_log: list[str] = field(default_factory=list)
+    exec_exit: int | None = None
+    exec_output: str = ""
 
     def to_dict(self) -> dict:
         return {
             "status": self.status,
             "confirmed": self.confirmed,
             "attempts": self.attempts,
-            "pytest_exit": self.pytest_exit,
-            "marker": self.marker,
+            "plan": self.plan,
+            "plan_text": self.plan_text,
+            "check_value": self.check_value,
+            "step_log": self.step_log,
             "problems": self.problems,
-            "test_code": self.test_code,
-            "pytest_output_tail": self.pytest_output[-1500:],
-            "calls": self.calls,
-            "tampering": self.tampering,
+            "exec_exit": self.exec_exit,
+            "exec_output_tail": self.exec_output[-1500:],
         }
 
 
-SYSTEM_PROMPT_TEMPLATE = """\
-You are the reproduction-test stage of a bug finder. You are given:
-1. the original Python module (each line prefixed "L<n>:"),
-2. a TLA+ counterexample trace: the sequence of states TLC explored until
-   the invariant was violated,
-3. the violated invariant (name + description).
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
 
-Write ONE pytest test function that reproduces the violation on the REAL
-module. Return ONLY a JSON object: { "test_code": <python source as string> }
+def _is_public_name(name) -> bool:
+    """A usable public Python identifier (no leading underscore, not keyword)."""
+    return (
+        isinstance(name, str)
+        and name.isidentifier()
+        and not name.startswith("_")
+        and not keyword.iskeyword(name)
+    )
 
-Hard rules:
-- The test file is executed in a directory where the original module is
-  importable by its module name: {import_name}. Import it exactly that way
-  (e.g. "import {import_name}").
-- Drive the module through the event sequence implied by the trace, in order,
-  using its real functions/classes. Prefer direct calls; use threads only if
-  the trace semantics require interleaving, and keep them bounded and
-  deterministic.
-- Reset module-level state ONLY by calling the module's own reset function
-  if it has one, or by using a fresh instance. Never reset by assignment:
-  the harness rejects "mod.attr = ..." and any other state injection, even
-  a reset to the initial value.
-- Define EXACTLY ONE test function.
-- The invariant check must be CONDITIONAL: the marker AssertionError may
-  only be raised inside a non-constant condition over values the module
-  produced. Raising the marker unconditionally is rejected.
-- Never replace, patch or reload the module or its functions (no
-  monkeypatch/mock/patch/setattr/reload/sys.modules tricks). The harness
-  records every call to the module's functions and checks that the module
-  was not tampered with; a test that never calls the module, or that
-  patches it, cannot confirm anything.
-- End the test with the invariant check as a distinctive failure:
-      if not <invariant_condition>:
-          raise AssertionError(f"{MARKER_PREFIX} <name> - <description>, got <actual>")
-  The marker prefix must appear exactly as shown.
-- The test must be deterministic and self-contained (no network, no sleeps
-  longer than 0.1s, no input()).
-- Do not modify the original module. Do not weaken the invariant.
-"""
 
-USER_TEMPLATE = """\
-Original module ({module_name}, import as "{import_name}"):
+def _is_ref(value) -> bool:
+    """True for a step-result reference argument: exactly {"ref": "<name>"}."""
+    return (
+        isinstance(value, dict)
+        and set(value.keys()) == {"ref"}
+        and isinstance(value.get("ref"), str)
+    )
 
-{numbered_source}
 
-Violated invariant: {invariant_name} - {invariant_description}
+def _short_repr(value, limit: int = 120) -> str:
+    try:
+        r = repr(value)
+    except BaseException:  # a pathological __repr__ must not break the run
+        r = f"<{type(value).__name__}>"
+    if len(r) > limit:
+        r = r[:limit] + "..."
+    return r
 
-Counterexample trace (TLC states, in order):
 
-{trace_text}
+def _format_args(args) -> str:
+    """Plain-text rendering of an argument list (references shown by name)."""
+    out = []
+    for a in args or []:
+        out.append(a["ref"] if _is_ref(a) else repr(a))
+    return ", ".join(out)
 
-Write the pytest module. Return ONLY the JSON object.
-"""
 
-FEEDBACK_TEMPLATE = """\
-Your previous test code did not pass validation.
+def _normalize_action(name: str) -> str:
+    """Normalize a TLA+ action label or Python method name for comparison.
 
-Problems:
-{problems}
+    PascalCase/camelCase labels become snake_case and everything is
+    lower-cased, so 'Send'/'send', 'OnAck'/'on_ack' and 'Take'/'take' match.
+    """
+    s = re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", name)
+    s = s.replace("-", "_").replace(" ", "_").replace(".", "_")
+    return s.lower()
 
-Return ONLY the corrected JSON object.
-"""
+
+_ACTION_LEAD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _extract_trace_actions(trace) -> list[str]:
+    """The normalized action names of a TLC counterexample trace, in order.
+
+    The initial-predicate state carries no action and is skipped; every other
+    state contributes its leading action label ('Send(1) line ...' -> 'send').
+    """
+    actions: list[str] = []
+    for s in trace or []:
+        desc = getattr(s, "description", None)
+        if desc is None and isinstance(s, dict):
+            desc = s.get("description", "")
+        desc = (desc or "").strip()
+        if not desc or desc.lower().startswith("initial predicate"):
+            continue
+        m = _ACTION_LEAD_RE.match(desc)
+        if m:
+            actions.append(_normalize_action(m.group(1)))
+    return actions
+
+
+def _parse_source(source_path):
+    try:
+        return ast.parse(Path(source_path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _class_exists(tree, cls_name: str) -> bool:
+    return any(
+        isinstance(n, ast.ClassDef) and n.name == cls_name and _is_public_name(n.name)
+        for n in tree.body
+    )
+
+
+def _class_methods(tree, cls_name: str) -> set[str]:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == cls_name:
+            return {
+                sub.name for sub in node.body
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _is_public_name(sub.name)
+            }
+    return set()
+
+
+def _module_functions(tree) -> set[str]:
+    return {
+        n.name for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_public_name(n.name)
+    }
 
 
 def _format_trace(trace: list[TraceState]) -> str:
@@ -254,416 +297,615 @@ def _format_trace(trace: list[TraceState]) -> str:
     return "\n".join(lines)
 
 
-def _module_alias_names(tree: ast.AST, import_name: str) -> set[str]:
-    """Names the test binds to the target module object ("import X [as Y]")."""
-    aliases: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == import_name:
-                    aliases.add(alias.asname or import_name)
-    return aliases
+# --------------------------------------------------------------------------
+# The allowlisted check evaluator (harness code — the LLM never runs code)
+# --------------------------------------------------------------------------
+
+_ALLOWED_CHECK_CALLS = frozenset({"len", "set", "all", "any"})
 
 
-def _attribute_base(node: ast.AST) -> str | None:
-    """Root name of an attribute chain: a.b.c -> "a"."""
-    while isinstance(node, ast.Attribute):
-        node = node.value
-    if isinstance(node, ast.Name):
-        return node.id
-    return None
+def _apply_cmp(op, left, right):
+    if isinstance(op, ast.Eq):
+        return left == right
+    if isinstance(op, ast.NotEq):
+        return left != right
+    if isinstance(op, ast.Lt):
+        return left < right
+    if isinstance(op, ast.LtE):
+        return left <= right
+    if isinstance(op, ast.Gt):
+        return left > right
+    if isinstance(op, ast.GtE):
+        return left >= right
+    if isinstance(op, ast.In):
+        return left in right
+    if isinstance(op, ast.NotIn):
+        return left not in right
+    if isinstance(op, ast.Is):
+        return left is right
+    if isinstance(op, ast.IsNot):
+        return left is not right
+    raise ValueError("unsupported comparison operator")
 
 
-def _targets_module(node: ast.expr, aliases: set[str], import_name: str) -> bool:
-    """True when an expression names the target module: the module object
-    itself (via an import alias), or a dotted import path string such as
-    "retry_counter.send"."""
-    if isinstance(node, ast.Name):
-        return node.id in aliases
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value == import_name or node.value.startswith(import_name + ".")
-    return False
-
-
-def _is_constant_expr(node: ast.AST) -> bool:
-    """True for expressions with a fixed truth value (True, 1 == 1, not False)."""
+def _eval_node(node, env):
+    """Evaluate one allowlisted AST node. Anything else raises ValueError."""
+    if isinstance(node, ast.Expression):
+        return _eval_node(node.body, env)
     if isinstance(node, ast.Constant):
-        return True
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Not, ast.USub, ast.UAdd)):
-        return _is_constant_expr(node.operand)
-    if isinstance(node, ast.BoolOp):
-        return all(_is_constant_expr(v) for v in node.values)
+        v = node.value
+        if v is None or isinstance(v, (bool, int, float, str)):
+            return v
+        raise ValueError(f"unsupported literal: {type(v).__name__}")
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"unknown name '{node.id}'")
+        return env[node.id]
+    if isinstance(node, ast.Attribute):
+        if node.attr.startswith("_"):
+            raise ValueError(f"attribute '{node.attr}' is not public")
+        return getattr(_eval_node(node.value, env), node.attr)
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.slice, ast.Slice):
+            raise ValueError("slice reads are not allowed; use an index")
+        return _eval_node(node.value, env)[_eval_node(node.slice, env)]
     if isinstance(node, ast.Compare):
-        return all(_is_constant_expr(x) for x in (node.left, *node.comparators))
-    return False
+        left = _eval_node(node.left, env)
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _eval_node(comparator, env)
+            if not _apply_cmp(op, left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            acc = True
+            for v in node.values:
+                acc = _eval_node(v, env)
+                if not acc:
+                    return acc
+            return acc
+        acc = False
+        for v in node.values:
+            acc = _eval_node(v, env)
+            if acc:
+                return acc
+        return acc
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_node(node.operand, env)
+        if isinstance(node.op, ast.Not):
+            return not operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        if isinstance(node.op, ast.UAdd):
+            return +operand
+        raise ValueError("unsupported unary operator")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_CHECK_CALLS:
+            fname = node.func.id if isinstance(node.func, ast.Name) else "an expression"
+            raise ValueError(f"only len/set/all/any may be called (got {fname})")
+        if node.keywords:
+            raise ValueError("keyword arguments are not allowed in the check")
+        args = [_eval_node(a, env) for a in node.args]
+        return {"len": len, "set": set, "all": all, "any": any}[node.func.id](*args)
+    if isinstance(node, ast.List):
+        return [_eval_node(e, env) for e in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_eval_node(e, env) for e in node.elts)
+    if isinstance(node, ast.Set):
+        return {_eval_node(e, env) for e in node.elts}
+    if isinstance(node, ast.Dict):
+        out = {}
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                raise ValueError("** unpacking is not allowed in the check")
+            out[_eval_node(k, env)] = _eval_node(v, env)
+        return out
+    raise ValueError(f"unsupported expression in the check: {type(node).__name__}")
 
 
-def _node_in_block(node: ast.AST, block: list[ast.stmt]) -> bool:
-    return any(node is n for stmt in block for n in ast.walk(stmt))
+def eval_check(expr, env):
+    """Parse and evaluate a check expression under the allowlist.
+
+    ``env`` maps the bound names (``obj`` and any step-result names) to values.
+    Raises ValueError for any disallowed syntax (assignment/walrus, other
+    calls, private attributes, comprehensions, lambdas, ...) — the evaluator
+    never falls back to ``eval``.
+    """
+    if not isinstance(expr, str):
+        raise ValueError("check must be a string expression")
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"check is not a valid expression: {exc}") from exc
+    return _eval_node(tree.body, env)
 
 
-def _marker_raise_is_conditional(node: ast.AST, parents: dict) -> bool:
-    """True when the node is lexically nested inside a non-constant if/while
-    block — i.e. it only executes under a condition, not unconditionally."""
-    cur: ast.AST = node
-    while cur in parents:
-        parent = parents[cur]
-        if isinstance(parent, (ast.If, ast.While)) and not _is_constant_expr(parent.test):
-            if isinstance(parent, ast.If):
-                blocks = [parent.body, parent.orelse]
-            else:
-                blocks = [parent.body]
-            if any(_node_in_block(cur, b) for b in blocks):
-                return True
-        cur = parent
-    return False
+def validate_check(expr, bound_names: set[str]) -> list[str]:
+    """Structural validation of a check expression (problems, not exceptions).
 
-
-def _validate_test(code: str, import_name: str) -> list[str]:
-    """Structural validation of generated test code (review finding 1).
-
-    Beyond the string checks, the AST is inspected so that a test cannot:
-    raise the marker unconditionally, assign to the module under test
-    (including resetting its state by assignment), rebind or delete the
-    module name, or patch/replace/reload it. Tests that do any of this are
-    rejected and fed back to the LLM; the harness call recorder (a
-    conftest generated into the workdir) enforces the same rules
-    dynamically at run time.
+    Mirrors :func:`eval_check`'s allowlist so a bad check is rejected before
+    the plan ever runs, with feedback the LLM can act on.
     """
     problems: list[str] = []
-    if not code.strip():
-        return ["test_code is empty"]
-    if f"import {import_name}" not in code and f"from {import_name}" not in code:
-        problems.append(f'test_code must import the module as "{import_name}"')
-    if MARKER_PREFIX not in code:
-        problems.append(f'test_code must raise AssertionError with the marker "{MARKER_PREFIX} <name> - ..."')
+    if not isinstance(expr, str) or not expr.strip():
+        return ["check must be a non-empty string expression"]
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(expr, mode="eval")
     except SyntaxError as exc:
-        problems.append(f"test_code is not valid Python: {exc}")
-        return problems
-    test_funcs = [
-        n for n in ast.walk(tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and n.name.startswith("test_")
-    ]
-    if len(test_funcs) != 1:
+        return [f"check is not a valid expression: {exc}"]
+    referenced: set[str] = set()
+
+    def walk(node):
+        if isinstance(node, ast.Expression):
+            walk(node.body)
+            return
+        if isinstance(node, ast.Constant):
+            v = node.value
+            if not (v is None or isinstance(v, (bool, int, float, str))):
+                problems.append(f"unsupported literal in check: {type(v).__name__}")
+            return
+        if isinstance(node, ast.Name):
+            if node.id in bound_names:
+                referenced.add(node.id)
+            else:
+                problems.append(
+                    f"check references unknown name '{node.id}' "
+                    "(only obj and step results may be referenced)"
+                )
+            return
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                problems.append(f"check reads non-public attribute '{node.attr}'")
+            walk(node.value)
+            return
+        if isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Slice):
+                problems.append("check uses a slice read; only index reads are allowed")
+            walk(node.value)
+            walk(node.slice)
+            return
+        if isinstance(node, ast.Compare):
+            walk(node.left)
+            for c in node.comparators:
+                walk(c)
+            return
+        if isinstance(node, ast.BoolOp):
+            for v in node.values:
+                walk(v)
+            return
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.Not, ast.USub, ast.UAdd)):
+                problems.append("unsupported unary operator in check")
+            walk(node.operand)
+            return
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_CHECK_CALLS:
+                problems.append("check may only call len, set, all or any")
+            if node.keywords:
+                problems.append("check calls must not use keyword arguments")
+            for a in node.args:
+                walk(a)
+            return
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for e in node.elts:
+                walk(e)
+            return
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if k is None:
+                    problems.append("check must not use ** unpacking")
+                else:
+                    walk(k)
+                walk(v)
+            return
         problems.append(
-            f"test_code must define exactly one 'def test_...' function "
-            f"(found {len(test_funcs)})"
+            f"unsupported expression in check: {type(node).__name__} "
+            "(no assignment, eval, comprehensions, lambdas or other calls)"
         )
-    parents: dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[child] = parent
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Raise):
-            segment = ast.get_source_segment(code, node) or ""
-            if MARKER_PREFIX in segment and not _marker_raise_is_conditional(node, parents):
-                problems.append(
-                    "the invariant check must be conditional: the AssertionError "
-                    f'carrying the marker "{MARKER_PREFIX}" may only be raised '
-                    "inside a non-constant condition over values the module "
-                    "produced (e.g. 'if not <observed> <= <bound>:'); an "
-                    "unconditional raise is rejected"
-                )
-        elif isinstance(node, ast.Assert):
-            segment = ast.get_source_segment(code, node) or ""
-            if MARKER_PREFIX in segment and _is_constant_expr(node.test):
-                problems.append(
-                    "an assert carrying the invariant marker must have a "
-                    "non-constant condition"
-                )
-    aliases = _module_alias_names(tree, import_name)
-    if aliases:
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if isinstance(target, ast.Attribute) and _attribute_base(target) in aliases:
-                        problems.append(
-                            f"the test must not assign to the module under test "
-                            f"('{ast.unparse(target)}'): drive the module through "
-                            "its functions, or use a fresh instance; injecting "
-                            "state by assignment (even a reset to the initial "
-                            "value) is rejected"
-                        )
-                        break
-                    if isinstance(target, ast.Name) and target.id in aliases:
-                        problems.append(f"the test must not rebind the module name '{target.id}'")
-                        break
-            elif isinstance(node, ast.Delete):
-                for target in node.targets:
-                    if isinstance(target, ast.Attribute) and _attribute_base(target) in aliases:
-                        problems.append(
-                            "the test must not delete attributes of the module under test"
-                        )
-                        break
-            elif isinstance(node, ast.Call):
-                func = node.func
-                if isinstance(func, ast.Name) and func.id == "setattr":
-                    if node.args and _targets_module(node.args[0], aliases, import_name):
-                        problems.append("setattr() on the module under test is rejected")
-                elif isinstance(func, ast.Attribute):
-                    attr = func.attr
-                    if attr in ("setattr", "patch") and node.args and _targets_module(
-                        node.args[0], aliases, import_name
-                    ):
-                        problems.append(
-                            f"{attr}(...) targeting the module under test is "
-                            "rejected: the test must drive the real module, not "
-                            "replace its functions"
-                        )
-                    elif (
-                        attr == "object"
-                        and isinstance(func.value, ast.Attribute)
-                        and func.value.attr == "patch"
-                        and node.args
-                        and _targets_module(node.args[0], aliases, import_name)
-                    ):
-                        problems.append(
-                            "patch.object(...) on the module under test is rejected"
-                        )
-                    elif attr == "reload" and node.args and _targets_module(
-                        node.args[0], aliases, import_name
-                    ):
-                        problems.append("reloading the module under test is rejected")
-    sys_aliases: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "sys":
-                    sys_aliases.add(alias.asname or "sys")
-    if sys_aliases:
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if (
-                        isinstance(target, ast.Subscript)
-                        and isinstance(target.value, ast.Attribute)
-                        and target.value.attr == "modules"
-                        and _attribute_base(target.value) in sys_aliases
-                    ):
-                        problems.append("the test must not replace entries in sys.modules")
-                        break
+
+    walk(tree)
+    if not referenced:
+        problems.append(
+            "the check must reference obj or at least one step result "
+            "(a constant check proves nothing)"
+        )
     return problems
 
 
-def _marker_in_failure_lines(output: str, marker_name: str) -> bool:
-    """True when a pytest failure line (E ...) carries the invariant marker."""
-    needle = f"{MARKER_PREFIX} {marker_name}"
-    return any(line.lstrip().startswith("E") and needle in line for line in output.splitlines())
+# --------------------------------------------------------------------------
+# Plan validation
+# --------------------------------------------------------------------------
 
+def _validate_action_order(steps: list, trace, method_names: set[str] | None) -> list[str]:
+    """The steps must follow the action order of the TLC counterexample trace.
 
-def _classify_repro(
-    pytest_exit: int | None,
-    output: str,
-    invariant_name: str,
-    evidence: dict | None = None,
-) -> tuple[str, bool, list[str]]:
-    """Apply the confirmation rule to a pytest run.
-
-    pytest exit codes: 0 = all tests passed, 1 = tests failed, 2 = interrupted,
-    3 = internal error, 4 = usage error (e.g. file/dir not found), 5 = no
-    tests collected. Only 0 and 1 are verdicts; anything else (or no exit
-    code at all, e.g. a timeout) is a tool error and must NOT be reported as
-    "unconfirmed" — the run simply produced no verdict.
-
-    A failing run whose failure line carries the marker is confirmed only
-    when the harness evidence shows the test actually called the target
-    module and did not tamper with it (review finding 1). Missing evidence
-    fails closed: no recorded calls means no confirmation.
+    One step per traced action, in the same order. Where a traced action label
+    corresponds to a public method of the target, the step's method must match
+    it; a label with no method counterpart (e.g. TLC's enclosing 'Next', or a
+    spec-local name) degrades to a step-count check at that position.
     """
-    if pytest_exit == 0:
-        return "unconfirmed", False, []
-    if pytest_exit == 1 and _pytest_failed_to_start(output):
-        return "error", False, [
-            "pytest exited 1 without running a test session (startup "
-            "failure, e.g. pytest not installed); a run where the test "
-            "never executed is an error, never 'unconfirmed'"
-        ]
-    if pytest_exit == 1:
-        if _marker_in_failure_lines(output, invariant_name):
-            ev = evidence or {}
-            tampering = [str(t) for t in (ev.get("tampering") or [])]
-            if tampering:
-                return "unconfirmed", False, [
-                    f"harness rejected the test: {t}" for t in tampering
-                ]
-            if ev.get("import_error"):
-                return "unconfirmed", False, [
-                    f"the harness could not load the target module: {ev['import_error']}; "
-                    "the test cannot have driven the real module"
-                ]
-            if not ev.get("present"):
-                return "unconfirmed", False, [
-                    "the harness recorded no evidence for this run "
-                    "(module_calls.json missing); CONFIRMED requires "
-                    "harness-recorded calls to the module"
-                ]
-            calls = [str(c) for c in (ev.get("calls") or [])]
-            if not calls:
-                return "unconfirmed", False, [
-                    "the test never called any function of the target module "
-                    "(the harness recorded 0 calls); a CONFIRMED verdict "
-                    "requires the test to drive the real module"
-                ]
-            return "confirmed", True, []
-        return "unconfirmed", False, []
-    if pytest_exit is None:
-        detail = "pytest did not return an exit code (timeout or crash)"
+    problems: list[str] = []
+    actions = _extract_trace_actions(trace)
+    step_methods = [
+        s["method"] for s in steps
+        if isinstance(s, dict) and isinstance(s.get("method"), str)
+    ]
+    if len(step_methods) != len(actions):
+        problems.append(
+            f"the plan has {len(step_methods)} step(s) but the TLC counterexample "
+            f"trace has {len(actions)} action(s); the steps must follow the trace's "
+            "action order one-to-one (add, remove, reorder or skip no action)"
+        )
+        return problems
+    if method_names is None:
+        return problems
+    norm_methods = {_normalize_action(m) for m in method_names}
+    for i, (m, a) in enumerate(zip(step_methods, actions)):
+        if a in norm_methods and _normalize_action(m) != a:
+            problems.append(
+                f"step {i + 1} calls '{m}' but action {i + 1} of the TLC trace is "
+                f"'{a}'; the steps must follow the trace's action order"
+            )
+    return problems
+
+
+def validate_plan(plan, source_path, trace) -> list[str]:
+    """Validate an LLM-returned plan against the module source and the trace."""
+    problems: list[str] = []
+    if not isinstance(plan, dict):
+        return ["the reply must be a JSON object with keys setup, steps and check"]
+    extra = set(plan.keys()) - {"setup", "steps", "check"}
+    if extra:
+        problems.append(
+            f"unexpected keys in the plan: {sorted(extra)} "
+            "(only setup, steps and check are allowed)"
+        )
+
+    tree = _parse_source(source_path)
+    setup = plan.get("setup")
+    method_names: set[str] | None = None
+
+    if setup is not None:
+        if not isinstance(setup, dict):
+            problems.append('setup must be an object like {"class": "Name", "args": [...]} (or omitted)')
+        else:
+            cls = setup.get("class")
+            if not _is_public_name(cls):
+                problems.append("setup.class must be a public class name of the module")
+            elif tree is not None:
+                if not _class_exists(tree, cls):
+                    problems.append(f"setup.class '{cls}' is not a public class of the module")
+                else:
+                    method_names = _class_methods(tree, cls)
+            args = setup.get("args", [])
+            if not isinstance(args, list):
+                problems.append("setup.args must be a list of literals")
+            else:
+                for j, a in enumerate(args):
+                    if _is_ref(a):
+                        problems.append(f"setup.args[{j}] must be a literal, not a step reference")
+    elif tree is not None:
+        method_names = _module_functions(tree)
+
+    steps = plan.get("steps")
+    if not isinstance(steps, list):
+        problems.append("steps must be a list")
+        steps = []
+    result_names: set[str] = set()
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            problems.append(f'step {i + 1} must be an object like {{"method": ..., "args": [...]}}')
+            continue
+        method = step.get("method")
+        if not _is_public_name(method):
+            problems.append(f"step {i + 1}.method must be a public method name (no leading underscore)")
+        elif method_names is not None and method not in method_names:
+            problems.append(f"step {i + 1}: '{method}' is not a public method of the target")
+        args = step.get("args", [])
+        if not isinstance(args, list):
+            problems.append(f"step {i + 1}.args must be a list")
+        else:
+            for j, a in enumerate(args):
+                if _is_ref(a) and a["ref"] not in result_names:
+                    problems.append(
+                        f"step {i + 1}.args[{j}] references unknown step result '{a['ref']}'"
+                    )
+        rname = step.get("result")
+        if rname is not None:
+            if not _is_public_name(rname):
+                problems.append(f"step {i + 1}.result must be a valid name")
+            elif rname == "obj" or rname in result_names:
+                problems.append(f"step {i + 1}.result name '{rname}' is reserved or duplicate")
+            else:
+                result_names.add(rname)
+
+    problems.extend(validate_check(plan.get("check"), {"obj"} | result_names))
+    problems.extend(_validate_action_order(steps, trace, method_names))
+    return problems
+
+
+def _normalize_plan(plan: dict) -> dict:
+    """Canonicalize a validated plan for execution and storage."""
+    setup = plan.get("setup")
+    if setup is not None:
+        setup = {"class": setup.get("class"), "args": list(setup.get("args") or [])}
+    steps = [
+        {
+            "method": s.get("method"),
+            "args": list(s.get("args") or []),
+            "result": s.get("result"),
+        }
+        for s in (plan.get("steps") or [])
+    ]
+    return {"setup": setup, "steps": steps, "check": plan.get("check")}
+
+
+def render_plan_text(plan: dict) -> str:
+    """Plain-text rendering of a plan (setup / steps / check) for the report."""
+    lines: list[str] = []
+    setup = plan.get("setup")
+    if setup:
+        lines.append(f"setup: {setup.get('class')}({_format_args(setup.get('args'))})")
     else:
-        detail = f"pytest tool error (exit code {pytest_exit})"
-    return "error", False, [f"{detail}; the run produced no confirmation verdict"]
+        lines.append("setup: (none — obj is the module itself)")
+    lines.append("steps:")
+    steps = plan.get("steps") or []
+    if not steps:
+        lines.append("  (no steps)")
+    for i, s in enumerate(steps, 1):
+        line = f"  {i}. {s.get('method')}({_format_args(s.get('args'))})"
+        if s.get("result"):
+            line += f"  -> {s['result']}"
+        lines.append(line)
+    lines.append(f"check: {plan.get('check')}")
+    return "\n".join(lines)
 
 
-_CONFTEST_TEMPLATE = '''\
-"""tracehound harness call-recorder — generated by the repro stage.
+# --------------------------------------------------------------------------
+# Plan execution (runs in the child process)
+# --------------------------------------------------------------------------
 
-Not part of the analyzed module and not LLM code. It loads the target
-module, wraps every top-level function and every top-level class method
-with a call recorder, and writes the recorded calls plus a tamper check to
-module_calls.json. The harness uses this evidence to decide whether a
-CONFIRMED verdict is earned (review finding 1): the failing test must have
-called the module's functions, and the module must not have been replaced,
-patched or assigned to by the test.
-"""
-import functools
-import importlib.util
-import json
-import sys
-import types as _types
-from pathlib import Path
+def _load_target_module(source_path, import_name: str):
+    """Load the ORIGINAL module under the harness-provided safe import name.
 
-_IMPORT_NAME = __IMPORT_NAME__
-_SOURCE_PATH = __SOURCE_PATH__
-_LOG_PATH = Path(__file__).resolve().parent / "module_calls.json"
-
-_state = {
-    "calls": [],
-    "tampering": [],
-    "import_error": None,
-    "module": None,
-    "wrapped": {},
-    "class_wrappers": {},
-}
-
-
-def _record(label):
-    _state["calls"].append(label)
-
-
-def _make_wrapper(fn, label):
-    if getattr(fn, "_tracehound_recorded", False):
-        return fn
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        _record(label)
-        return fn(*args, **kwargs)
-
-    wrapper._tracehound_recorded = True
-    return wrapper
-
-
-def _load_and_wrap():
-    # The source directory is APPENDED (never prepended) to sys.path so the
-    # analyzed module's siblings stay importable without shadowing the
-    # stdlib or site-packages (review finding 6).
-    source_dir = str(Path(_SOURCE_PATH).resolve().parent)
+    The source directory is APPENDED (never prepended) to sys.path so the
+    analyzed module's siblings stay importable without shadowing the stdlib
+    or site-packages (review finding 6). Nothing is copied or modified.
+    """
+    source_dir = str(Path(source_path).resolve().parent)
     if source_dir not in sys.path:
         sys.path.append(source_dir)
+    spec = importlib.util.spec_from_file_location(import_name, str(source_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {source_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[import_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _resolve_args(args, results: dict) -> list:
+    resolved = []
+    for a in args:
+        if _is_ref(a):
+            name = a["ref"]
+            if name not in results:
+                raise KeyError(f"unknown step result '{name}'")
+            resolved.append(results[name])
+        else:
+            resolved.append(a)
+    return resolved
+
+
+def execute_plan(plan: dict, source_path, import_name: str) -> dict:
+    """Execute a validated plan against the module. Runs in the child process.
+
+    Never raises: returns a result dict. ``status`` is 'ok' only when EVERY
+    step ran and the check evaluated; otherwise 'error' with a reason. The
+    harness turns this into confirmed / unconfirmed / error.
+    """
+    result = {
+        "status": "error",
+        "error": None,
+        "steps_completed": 0,
+        "steps_total": len(plan.get("steps") or []),
+        "check_value": None,
+        "step_log": [],
+    }
     try:
-        # Load the ORIGINAL file under the harness-provided import name
-        # (a safe alias when the file stem would shadow the stdlib, is not
-        # a valid identifier, or collides with a harness-owned workdir
-        # name — review finding 6). Nothing is copied or modified.
-        spec = importlib.util.spec_from_file_location(_IMPORT_NAME, _SOURCE_PATH)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot load {_SOURCE_PATH}")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[_IMPORT_NAME] = mod
-        spec.loader.exec_module(mod)
-    except BaseException as exc:  # never take pytest down with the recorder
-        sys.modules.pop(_IMPORT_NAME, None)
-        _state["import_error"] = type(exc).__name__ + ": " + str(exc)
-        return
-    _state["module"] = mod
-    try:
-        for name, obj in list(vars(mod).items()):
-            if isinstance(obj, _types.FunctionType):
-                wrapper = _make_wrapper(obj, name)
-                setattr(mod, name, wrapper)
-                _state["wrapped"][name] = wrapper
-        for name, obj in list(vars(mod).items()):
-            if isinstance(obj, type) and getattr(obj, "__module__", None) == _IMPORT_NAME:
-                for attr, member in list(vars(obj).items()):
-                    if isinstance(member, _types.FunctionType):
-                        wrapper = _make_wrapper(member, name + "." + attr)
-                        setattr(obj, attr, wrapper)
-                        _state["class_wrappers"].setdefault(name, {})[attr] = wrapper
-    except BaseException as exc:
-        _state["tampering"].append(
-            "recorder failure: " + type(exc).__name__ + ": " + str(exc)
+        mod = _load_target_module(source_path, import_name)
+    except BaseException as exc:  # never take the runner down with the module
+        result["error"] = f"could not load the target module: {type(exc).__name__}: {exc}"
+        return result
+
+    setup = plan.get("setup")
+    if setup:
+        cls_name = setup.get("class")
+        cls = getattr(mod, cls_name, None)
+        if not isinstance(cls, type):
+            result["error"] = f"setup class '{cls_name}' is not a public class of the module"
+            return result
+        try:
+            obj = cls(*_resolve_args(setup.get("args") or [], {}))
+        except BaseException as exc:
+            result["error"] = f"instantiating {cls_name} failed: {type(exc).__name__}: {exc}"
+            return result
+    else:
+        obj = mod
+
+    results: dict = {}
+    steps = plan.get("steps") or []
+    for i, step in enumerate(steps):
+        method = step.get("method")
+        if not _is_public_name(method) or not hasattr(obj, method):
+            result["error"] = f"step {i + 1}: '{method}' is not a public method of the target"
+            return result
+        fn = getattr(obj, method)
+        if not callable(fn):
+            result["error"] = f"step {i + 1}: '{method}' is not callable"
+            return result
+        try:
+            args = _resolve_args(step.get("args") or [], results)
+        except BaseException as exc:
+            result["error"] = f"step {i + 1}: {exc}"
+            return result
+        try:
+            retval = fn(*args)
+        except BaseException as exc:
+            result["error"] = f"step {i + 1} ({method}) raised: {type(exc).__name__}: {exc}"
+            return result
+        result["steps_completed"] = i + 1
+        result["step_log"].append(
+            f"{i + 1}. {method}({_format_args(step.get('args'))}) -> {_short_repr(retval)}"
         )
+        rname = step.get("result")
+        if rname:
+            results[rname] = retval
 
-
-def _write_log():
-    tampering = list(_state["tampering"])
-    mod = _state["module"]
-    if mod is not None:
-        if sys.modules.get(_IMPORT_NAME) is not mod:
-            tampering.append("the test replaced the target module object (sys.modules)")
-        for name, wrapper in _state["wrapped"].items():
-            if getattr(mod, name, None) is not wrapper:
-                tampering.append(
-                    "module function '" + name + "' was replaced by the test"
-                )
-        for cls_name, methods in _state["class_wrappers"].items():
-            cls = getattr(mod, cls_name, None)
-            if not isinstance(cls, type):
-                tampering.append("class '" + cls_name + "' was replaced by the test")
-                continue
-            for attr, wrapper in methods.items():
-                if getattr(cls, attr, None) is not wrapper:
-                    tampering.append(
-                        "class '" + cls_name + "' method '" + attr
-                        + "' was replaced by the test"
-                    )
+    env = {"obj": obj}
+    env.update(results)
     try:
-        _LOG_PATH.write_text(
-            json.dumps(
-                {
-                    "import_name": _IMPORT_NAME,
-                    "calls": _state["calls"],
-                    "tampering": tampering,
-                    "import_error": _state["import_error"],
-                },
-                indent=2,
+        value = eval_check(plan.get("check"), env)
+    except BaseException as exc:
+        result["error"] = f"check evaluation failed: {type(exc).__name__}: {exc}"
+        return result
+    result["check_value"] = bool(value)
+    result["status"] = "ok"
+    return result
+
+
+# --------------------------------------------------------------------------
+# Prompts
+# --------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """\
+You are the reproduction stage of a bug finder. You do NOT write Python code.
+You return ONE JSON object — a reproduction plan — that a harness executes for
+you against the original module.
+
+The plan has exactly three keys:
+
+{
+  "setup": {"class": "<public class name>", "args": [<literal arguments>]},
+  "steps": [ {"method": "<public method name>", "args": [<argument>], "result": "<optional name>"}, ... ],
+  "check": "<one boolean expression>"
+}
+
+setup (optional):
+- Instantiate this public class of the module; the instance is bound to the
+  name `obj`. `args` are literal arguments (strings, numbers, booleans, null,
+  lists). If the module has no class to instantiate (only functions), OMIT
+  setup entirely; then `obj` is the module itself and the steps call its
+  public functions.
+
+steps:
+- An ordered list of calls on `obj`. Step k calls obj.<method>(<args>) in order.
+- Only PUBLIC methods may be called (a name not starting with underscore).
+- Each argument is either a literal, or {"ref": "<name>"} for the result of an
+  EARLIER step that bound it via "result".
+- "result" is optional: it binds this step's return value to a name that later
+  steps and the check can reference.
+- The steps MUST follow the action order of the TLC counterexample trace: one
+  step per traced action, in the same order. Do not add, remove, reorder or
+  skip actions.
+
+check:
+- ONE boolean expression, evaluated by the harness over the PUBLIC attributes
+  of `obj` and the step results. It must be true when the invariant HOLDS on
+  the driven trace and false when the invariant is VIOLATED.
+- Allowed: comparisons (== != < <= > >= in, not in, is, is not), boolean
+  operators (and, or, not), the functions len, set, all, any, attribute reads
+  (obj.attr), and index reads (obj.attr[0]).
+- NOT allowed: any other function call, assignment, eval, comprehensions,
+  lambdas, or reading private (underscore) attributes.
+- The check must reference `obj` or at least one step result.
+
+The harness runs every step and evaluates the check. A finding is CONFIRMED
+only when every step ran and the check evaluated to false. You write no code;
+return ONLY the JSON object.
+"""
+
+
+def _build_user_message(
+    source_path: Path,
+    numbered: str,
+    invariant_name: str,
+    invariant_description: str,
+    trace: list[TraceState],
+) -> str:
+    return (
+        f"Original module ({source_path.name}):\n\n{numbered}\n\n"
+        f"Violated invariant: {invariant_name} - {invariant_description}\n\n"
+        "Counterexample trace (TLC states, in order). State 1 is the initial\n"
+        "predicate; every later state is one action, and your steps must follow\n"
+        "those actions in that order:\n\n"
+        f"{_format_trace(trace)}\n\n"
+        "Return ONLY the JSON plan object (setup/steps/check). No code, no prose."
+    )
+
+
+def _build_feedback(problems: list[str]) -> str:
+    return (
+        "Your previous plan was rejected.\n\nProblems:\n"
+        + "\n".join(f"- {p}" for p in problems)
+        + "\n\nReturn ONLY the corrected JSON plan object."
+    )
+
+
+def build_repro_plan(
+    client: LLMClient,
+    source_path: str | Path,
+    trace: list[TraceState],
+    invariant_name: str,
+    invariant_description: str,
+    *,
+    max_attempts: int = MAX_REPRO_ATTEMPTS,
+) -> tuple[dict, int]:
+    """LLM sub-stage: produce a validated reproduction plan for the trace.
+
+    Returns ``(plan, attempts_used)``. Raises :class:`ReproError` when the
+    plan never passes validation.
+    """
+    source_path = Path(source_path)
+    source = source_path.read_text(encoding="utf-8")
+    lines = source.splitlines()
+    numbered = "\n".join(f"L{i}: {line}" for i, line in enumerate(lines, start=1))
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": _build_user_message(
+                source_path, numbered, invariant_name, invariant_description, trace
             ),
-            encoding="utf-8",
-        )
-    except BaseException:
-        pass
+        },
+    ]
+    problems: list[str] = []
+    for attempt in range(1, max_attempts + 1):
+        reply = client.chat(messages, temperature=0.0, purpose="repro")
+        try:
+            payload = extract_json(reply)
+        except LLMError as exc:
+            problems = [f"reply was not valid JSON: {exc}"]
+        else:
+            if not isinstance(payload, dict):
+                problems = ["reply must be a JSON object with keys setup, steps and check"]
+            else:
+                problems = validate_plan(payload, source_path, trace)
+                if not problems:
+                    return _normalize_plan(payload), attempt
+        if attempt < max_attempts:
+            messages = [
+                *messages,
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": _build_feedback(problems)},
+            ]
+    raise ReproError(problems, max_attempts)
 
 
-def pytest_configure(config):
-    try:
-        _load_and_wrap()
-    except BaseException as exc:
-        _state["tampering"].append(
-            "recorder setup failure: " + type(exc).__name__ + ": " + str(exc)
-        )
-
-
-def pytest_sessionfinish(session, exitstatus):
-    try:
-        _write_log()
-    except BaseException:
-        pass
-'''
-
+# --------------------------------------------------------------------------
+# Plan execution harness (parent side)
+# --------------------------------------------------------------------------
 
 # Names the harness itself owns in the repro workdir — a target module with
 # one of these stems must not be registered under it.
@@ -671,15 +913,15 @@ _HARNESS_RESERVED_NAMES = frozenset({"conftest", "test_repro"})
 
 
 def _module_import_name(source_path: Path) -> str:
-    """The module name the generated test must import the target by.
+    """The module name the harness loads the target under.
 
-    The file stem is used when it is a safe import name: a valid
-    identifier, not a keyword, not a stdlib module name (review finding 6:
-    a module named types.py must not shadow the stdlib for the whole
-    pytest process) and not a name the harness itself owns in the workdir.
-    Otherwise a stable alias (``tracehound_target_<sanitized stem>``) is
-    used: the harness conftest loads the ORIGINAL file under that name, so
-    the source is never copied, modified or shadowed.
+    The file stem is used when it is a safe import name: a valid identifier,
+    not a keyword, not a stdlib module name (review finding 6: a module named
+    types.py must not shadow the stdlib for the whole child process) and not a
+    name the harness itself owns in the workdir. Otherwise a stable alias
+    (``tracehound_target_<sanitized stem>``) is used: the harness loads the
+    ORIGINAL file under that name, so the source is never copied, modified or
+    shadowed.
 
     Limitation: a stem colliding with an installed third-party package name
     is not detected here (rare; the alias mechanism would still load the
@@ -696,129 +938,85 @@ def _module_import_name(source_path: Path) -> str:
     return "tracehound_target_" + re.sub(r"\W", "_", stem)
 
 
-def _write_conftest(workdir: Path, import_name: str, source_path: Path) -> None:
-    (workdir / "conftest.py").write_text(
-        _CONFTEST_TEMPLATE.replace("__IMPORT_NAME__", repr(import_name)).replace(
-            "__SOURCE_PATH__", repr(str(source_path))
-        ),
-        encoding="utf-8",
+# A FIXED harness template — not LLM code, not analyzed-module code. It reads
+# the validated plan from plan.json, executes it via execute_plan (which loads
+# the ORIGINAL module, calls only its public methods and evaluates the
+# allowlisted check), and writes repro_result.json. The harness reads that
+# file for the verdict; pytest's exit code is diagnostic only.
+_TEST_TEMPLATE = '''\
+"""tracehound reproduction runner — generated by the repro stage.
+
+This is a FIXED harness template, not LLM code and not analyzed-module code.
+The LLM supplies only the JSON plan in plan.json. This runner loads the
+ORIGINAL module, executes the plan (instantiate, call public methods, evaluate
+the allowlisted check) via tracehound.repro.execute_plan, and writes the
+outcome to repro_result.json.
+"""
+import json
+from pathlib import Path
+
+from tracehound.repro import execute_plan
+
+_SOURCE_PATH = __SOURCE_PATH__
+_IMPORT_NAME = __IMPORT_NAME__
+
+
+def test_repro_plan():
+    workdir = Path(__file__).resolve().parent
+    plan = json.loads((workdir / "plan.json").read_text(encoding="utf-8"))
+    result = execute_plan(plan, _SOURCE_PATH, _IMPORT_NAME)
+    (workdir / "repro_result.json").write_text(
+        json.dumps(result, indent=2), encoding="utf-8"
     )
+    # Sanity only: the runner always produces a result dict. The verdict is
+    # read from repro_result.json by the harness, not from pytest's exit code.
+    assert isinstance(result, dict) and result.get("status") in ("ok", "error")
+'''
 
 
-def _read_evidence(workdir: Path) -> dict:
-    """Read the harness call-recorder evidence for a repro run.
-
-    A missing or unreadable log means no evidence: callers must fail closed
-    (no recorded calls -> no confirmation).
-    """
-    evidence = {"present": False, "calls": [], "tampering": [], "import_error": None}
-    log = Path(workdir) / "module_calls.json"
+def _read_result(workdir: Path) -> dict | None:
+    log = Path(workdir) / "repro_result.json"
     if not log.is_file():
-        return evidence
+        return None
     try:
         data = json.loads(log.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return evidence
-    evidence["present"] = True
-    evidence["calls"] = [str(c) for c in data.get("calls", [])]
-    evidence["tampering"] = [str(t) for t in data.get("tampering", [])]
-    error = data.get("import_error")
-    evidence["import_error"] = str(error) if error else None
-    return evidence
+        return None
+    return data if isinstance(data, dict) else None
 
 
-def build_repro_test(
-    client: LLMClient,
-    source_path: str | Path,
-    trace: list[TraceState],
-    invariant_name: str,
-    invariant_description: str,
-    *,
-    max_attempts: int = MAX_REPRO_ATTEMPTS,
-) -> tuple[str, int]:
-    """LLM sub-stage: produce validated pytest source for the counterexample.
-
-    Returns ``(test_code, attempts_used)``.
-    """
-    source_path = Path(source_path)
-    source = source_path.read_text(encoding="utf-8")
-    lines = source.splitlines()
-    numbered = "\n".join(f"L{i}: {line}" for i, line in enumerate(lines, start=1))
-    import_name = _module_import_name(source_path)
-    system = SYSTEM_PROMPT_TEMPLATE.replace("{import_name}", import_name).replace(
-        "{MARKER_PREFIX}", MARKER_PREFIX
-    )
-    user = (
-        USER_TEMPLATE.replace("{module_name}", source_path.name)
-        .replace("{import_name}", import_name)
-        .replace("{numbered_source}", numbered)
-        .replace("{invariant_name}", invariant_name)
-        .replace("{invariant_description}", invariant_description)
-        .replace("{trace_text}", _format_trace(trace))
-    )
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
-    problems: list[str] = []
-    for attempt in range(1, max_attempts + 1):
-        reply = client.chat(messages, temperature=0.0, purpose="repro")
-        try:
-            payload = extract_json(reply)
-        except LLMError as exc:
-            problems = [f"reply was not valid JSON: {exc}"]
-        else:
-            if not isinstance(payload, dict) or not isinstance(payload.get("test_code"), str):
-                problems = ["reply must be a JSON object with a 'test_code' string"]
-            else:
-                problems = _validate_test(payload["test_code"], import_name)
-                if not problems:
-                    return payload["test_code"], attempt
-        if attempt < max_attempts:
-            messages = [
-                *messages,
-                {"role": "assistant", "content": reply},
-                {
-                    "role": "user",
-                    "content": FEEDBACK_TEMPLATE.replace("{problems}", "\n".join(f"- {p}" for p in problems)),
-                },
-            ]
-    raise ReproError(problems, max_attempts)
-
-
-def run_repro_test(
-    test_code: str,
+def run_repro_plan(
+    plan: dict,
     source_path: str | Path,
     *,
     workdir: str | Path,
     timeout: float = DEFAULT_REPRO_TIMEOUT_S,
-) -> tuple[int | None, str, float, dict]:
-    """Execute the generated test against the original source.
+) -> tuple[dict | None, int | None, str, float]:
+    """Execute a validated plan against the original source in a child process.
 
-    Returns ``(exit, output, duration, evidence)``; ``evidence`` is the
-    harness call-recorder record for the run (see ``_read_evidence``).
+    Returns ``(result, exit, output, duration)`` where ``result`` is the parsed
+    ``repro_result.json`` (None when the runner produced none).
 
-    All paths are resolved to absolute before the subprocess starts: the
-    child runs with cwd=workdir, so a relative test-file path would resolve
-    against the child's cwd and pytest would exit 4 ("file or directory not
-    found") whenever the caller passed a relative runs dir.
-
-    A generated conftest.py (the harness call recorder, review finding 1)
-    is installed in the workdir before the run; a stale module_calls.json
-    from an earlier run is removed so evidence can never be inherited.
-    The conftest loads the ORIGINAL source file under the harness-provided
-    import name (review finding 6) — no PYTHONPATH is set, so the analyzed
-    module can never shadow the stdlib or site-packages for the child.
+    All paths are resolved to absolute before the subprocess starts: the child
+    runs with cwd=workdir. A stale repro_result.json from an earlier run is
+    removed so a verdict can never be inherited. The child gets the minimal
+    allowlisted environment (review finding 2) and loads the ORIGINAL source
+    file under the harness-provided import name (review finding 6).
     """
     workdir = Path(workdir).resolve()
     source_path = Path(source_path).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
+    import_name = _module_import_name(source_path)
+    (workdir / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
     test_file = workdir / "test_repro.py"
-    test_file.write_text(test_code, encoding="utf-8")
-    stale_log = workdir / "module_calls.json"
-    if stale_log.exists():
-        stale_log.unlink()
-    _write_conftest(workdir, _module_import_name(source_path), source_path)
+    test_file.write_text(
+        _TEST_TEMPLATE.replace("__SOURCE_PATH__", repr(str(source_path)))
+        .replace("__IMPORT_NAME__", repr(import_name)),
+        encoding="utf-8",
+    )
+    stale = workdir / "repro_result.json"
+    if stale.exists():
+        stale.unlink()
     env = _child_env()
     start = time.monotonic()
     try:
@@ -843,14 +1041,40 @@ def run_repro_test(
             env=env,
         )
         output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        return proc.returncode, output, time.monotonic() - start, _read_evidence(workdir)
+        exit_code: int | None = proc.returncode
     except subprocess.TimeoutExpired:
-        return (
-            None,
-            f"pytest exceeded its timeout of {timeout}s",
-            time.monotonic() - start,
-            _read_evidence(workdir),
-        )
+        output = f"the reproduction runner exceeded its timeout of {timeout}s"
+        exit_code = None
+    duration = time.monotonic() - start
+    return _read_result(workdir), exit_code, output, duration
+
+
+def _classify_result(
+    result: dict | None, exit_code: int | None, output: str
+) -> tuple[str, bool, list[str]]:
+    """Apply the confirmation rule to a plan execution.
+
+    CONFIRMED requires that the harness ran every step (status 'ok') and the
+    check evaluated to false. A check that evaluated to true is 'unconfirmed'.
+    Anything that prevented a verdict — no result, an execution error, an
+    unevaluated check — is 'error', never 'unconfirmed' (review finding 3).
+    """
+    if result is None:
+        return "error", False, [
+            "the reproduction runner produced no result "
+            f"(runner exit code: {exit_code}); a run that produced no verdict is "
+            "an error, never 'unconfirmed'"
+        ]
+    if result.get("status") != "ok":
+        return "error", False, [
+            str(result.get("error") or "the reproduction plan could not be executed")
+        ]
+    check_value = result.get("check_value")
+    if check_value is None:
+        return "error", False, ["the check expression was not evaluated"]
+    if check_value is False:
+        return "confirmed", True, []
+    return "unconfirmed", False, []
 
 
 def reproduce(
@@ -864,25 +1088,24 @@ def reproduce(
     max_attempts: int = MAX_REPRO_ATTEMPTS,
     timeout: float = DEFAULT_REPRO_TIMEOUT_S,
 ) -> ReproResult:
-    """Full repro stage: generate the test, run it against the original code,
+    """Full repro stage: build the plan, run it against the original code,
     and apply the confirmation rule."""
-    marker = f"{MARKER_PREFIX} {invariant_name}"
     start = time.monotonic()
     if not pytest_available():
         return ReproResult(
-            test_code="",
-            marker=marker,
+            plan=None,
+            plan_text="",
             status="error",
             attempts=0,
             problems=[
                 "pytest is not installed/importable in this environment; the "
-                "reproduction test could not run. A run where the test never "
+                "reproduction runner could not run. A run where the plan never "
                 "executed is an error, never 'unconfirmed'."
             ],
             duration_s=time.monotonic() - start,
         )
     try:
-        test_code, attempts_used = build_repro_test(
+        plan, attempts_used = build_repro_plan(
             client,
             source_path,
             trace,
@@ -892,29 +1115,29 @@ def reproduce(
         )
     except ReproError as exc:
         return ReproResult(
-            test_code="",
-            marker=marker,
+            plan=None,
+            plan_text="",
             status="error",
             attempts=exc.attempts,
             problems=exc.problems,
             duration_s=time.monotonic() - start,
         )
-    pytest_exit, output, duration, evidence = run_repro_test(
-        test_code, source_path, workdir=workdir, timeout=timeout
+    plan_text = render_plan_text(plan)
+    result, exit_code, output, duration = run_repro_plan(
+        plan, source_path, workdir=workdir, timeout=timeout
     )
-    status, confirmed, problems = _classify_repro(
-        pytest_exit, output, invariant_name, evidence
-    )
+    status, confirmed, problems = _classify_result(result, exit_code, output)
+    result = result or {}
     return ReproResult(
-        test_code=test_code,
-        marker=marker,
-        pytest_exit=pytest_exit,
-        pytest_output=output,
-        confirmed=confirmed,
+        plan=plan,
+        plan_text=plan_text,
         status=status,
+        confirmed=confirmed,
         attempts=attempts_used,
         problems=problems,
         duration_s=time.monotonic() - start,
-        calls=[str(c) for c in evidence.get("calls", [])],
-        tampering=[str(t) for t in evidence.get("tampering", [])],
+        check_value=result.get("check_value"),
+        step_log=[str(s) for s in result.get("step_log", [])],
+        exec_exit=exit_code,
+        exec_output=output,
     )

@@ -5,18 +5,18 @@ A small bug finder for concurrent and stateful code.
 `tracehound` reads a small Python module, builds a formal model of its
 states, events and invariants, translates that model into a TLA+
 specification, model-checks it with TLC, and — when TLC finds a violation —
-generates a pytest that reproduces the counterexample against the *real*
-Python code. The result is a report that states exactly what was checked,
-what was found, and whether the finding is confirmed.
+produces a reproduction *plan* (JSON) that the harness itself executes
+against the *real* Python code. The result is a report that states exactly
+what was checked, what was found, and whether the finding is confirmed.
 
 ## Pipeline
 
 ```
-source module ──▶ state/event model ──▶ TLA+ spec ──▶ TLC ──▶ reproduction test ──▶ report
-  (Python)        (LLM, with line       (LLM, TLC     (tla2tools   (LLM, pytest      (runs/<id>/
-                   citations)            errors fed     .jar)        run against       report.md)
-                                         back, ≤5                        the real
-                                         attempts)                       code)
+source module ──▶ state/event model ──▶ TLA+ spec ──▶ TLC ──▶ reproduction plan ──▶ report
+  (Python)        (LLM, with line       (LLM, TLC     (tla2tools   (LLM plan,       (runs/<id>/
+                   citations)            errors fed     .jar)        harness-run      report.md)
+                                         back, ≤5                        against the
+                                         attempts)                       real code)
 ```
 
 Every stage persists its intermediate result under `runs/<id>/`, so a run can
@@ -39,19 +39,30 @@ small and focused on one job.
    timeout. Output is parsed into one of: `pass`, `violation` (with the
    counterexample trace), `error` (spec/tool problem) or `timeout`.
 4. **Reproduce** (`tracehound.repro`): on a violation, the counterexample
-   trace is sent to the LLM, which writes a pytest that drives the real
-   Python code toward the violating event sequence. The test is run against
-   the *original* source.
+   trace is sent to the LLM, which returns a JSON reproduction *plan* — it
+   writes no Python. The plan names a class to instantiate (or the module
+   itself), an ordered list of calls to its **public** methods (arguments are
+   literals or earlier step results), and one boolean **check** expression.
+   The harness validates the plan (public methods only, steps following the
+   trace's action order, an allowlisted check), then executes it itself
+   against the *original* source in an isolated child process and evaluates
+   the check with a small allowlisted evaluator — no `eval`, no assignment,
+   no other calls.
 5. **Report** (`tracehound.report`): `runs/<id>/report.md` summarizes the
-   model, the spec, the TLC result, the reproduction test and its verdict.
+   model, the spec, the TLC result, the reproduction plan and its verdict.
 
 ### Finding status
 
-A finding is **confirmed** only if the generated reproduction test *fails on
-the original code* for the *predicted reason* (the invariant the spec
-expected to hold). If the test fails for a different reason, passes, or the
-sequence cannot be reproduced, the finding is labeled **unconfirmed** — and
-the report says so. Nothing is ever softened to manufacture a confirmation.
+A finding is **confirmed** only if the harness itself ran *every* step of the
+reproduction plan and the check expression evaluated to **false** on the
+*original* code — i.e. the plan drove the module through the trace's action
+order and the predicted invariant was violated. If the check evaluated to
+true, or a step could not run, or the plan never passed validation, the
+finding is labeled **unconfirmed** or an **error** — never a manufactured
+confirmation. What this still cannot prove: the check expression is
+LLM-authored, so a *wrong* check (one that does not faithfully capture the
+invariant) can evaluate to false on correct code; and the module is exercised
+only in the ways the plan drives it.
 
 Grounding comes first: every invariant must quote an explicit requirement
 from the source — a docstring line or the module's requirements file — and a
@@ -110,12 +121,12 @@ contract.
 ## Design decisions
 
 - **Few dependencies.** Runtime uses the Python standard library (HTTP via
-  `urllib`, no vendor SDK) plus `pytest` — the reproduction stage executes
-  the generated test with it, so it is a declared dependency and is checked
-  at startup (a run where the test never executed is an *error*, never
-  *unconfirmed*). TLC is invoked as a subprocess (`java -cp tla2tools.jar
-  tlc2.TLC ...`); the jar is vendored under `tools/` with a pinned sha256
-  and a fetch script.
+  `urllib`, no vendor SDK) plus `pytest` — the reproduction stage runs its
+  plan through a pytest-executed harness template, so it is a declared
+  dependency and is checked at startup (a run where the plan never executed
+  is an *error*, never *unconfirmed*). TLC is invoked as a subprocess
+  (`java -cp tla2tools.jar tlc2.TLC ...`); the jar is vendored under `tools/`
+  with a pinned sha256 and a fetch script.
 - **TLC output is the contract.** The parser keys on TLC's stable output
   markers (`Model checking completed. No error has been found.`,
   `Error: Invariant <name> is violated.`, `Error: The behavior up to this
@@ -125,12 +136,14 @@ contract.
 - **Isolated TLC workdir.** TLC drops artifacts (`states/`, `*_TTrace_*`)
   next to the spec; it therefore always runs with its cwd inside
   `runs/<id>/tlc/`, and those artifacts are cleaned up.
-- **Minimal child-process environment.** The generated pytest runs with an
-  allowlisted minimal environment: `TRACEHOUND_*` variables and every
+- **Minimal child-process environment.** The plan-execution child runs with
+  an allowlisted minimal environment: `TRACEHOUND_*` variables and every
   non-allowlisted variable are stripped, so parent-process secrets never
-  reach the LLM-written test code. This is **not a sandbox** — the child
-  still has full filesystem and network access — so only trusted source
-  files should be analyzed.
+  reach the analyzed module's code. The child imports the original module
+  under a safe name (it can never shadow the stdlib) and may call only its
+  public methods. This is **not a sandbox** — the child still has full
+  filesystem and network access — so only trusted source files should be
+  analyzed.
 - **Determinism where possible.** TLC runs are not seeded by tracehound
   (TLC picks a random seed); the model/spec/repro stages are LLM-based and
   inherently non-deterministic, which is why every intermediate artifact is
@@ -166,8 +179,8 @@ relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300),
   mentions Java 21 — see PREFLIGHT.md for the documented deviation)
 - `tools/tla2tools.jar` — vendored, tlaplus v1.8.0,
   sha256 `cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d`
-- `pytest` ≥ 7 (declared dependency; the reproduction stage runs the
-  generated test with it and checks it at startup)
+- `pytest` ≥ 7 (declared dependency; the reproduction stage runs its plan
+  through a pytest-executed harness template and checks pytest at startup)
 
 ## Usage
 
@@ -202,8 +215,9 @@ These are engineering rules for the tool and for its development log:
 - Never claim something works unless it was run; the command and the real
   output go into PROGRESS.md.
 - Never weaken or delete a test or an invariant just to make a run pass.
-- A finding counts only if its reproduction test fails on the original code
-  for the predicted reason; otherwise it is labeled *unconfirmed*.
+- A finding counts as confirmed only if the harness itself ran every step of
+  the reproduction plan and its check evaluated to false on the original
+  code; otherwise it is labeled *unconfirmed* or an *error*.
 - An invariant is confirmed only when an explicit requirement (docstring or
   requirements file) states it and an adversarial check cannot reject that;
   otherwise it is reported as an *observation*, never confirmed.

@@ -812,6 +812,71 @@ procedure, verified by py_compile + suite.
 
 ---
 
+## Repro redesign: the LLM returns a JSON plan, the harness executes it — fix/review1, 2026-12-27 21:02 (Europe/Oslo) — implemented, 146/146 tests
+
+REVIEW.md finding 1 was still not fixed on `fix/review1`: an LLM-authored
+pytest could still be classified `confirmed` against CORRECT code — e.g.
+`mod_e.Processor(); flag = True; if flag: raise <marker>`, or
+`b = mod_b.Inbox(); b.receive(1); b.delivered = [1, 1]; raise`. The LLM was
+still writing Python, and the harness only checked that the test compiled and
+that the marker string appeared; nothing forced it to exercise the module or
+fail for the predicted invariant.
+
+### Redesign (repro.py rewritten: 920 -> 1142 lines)
+
+- The LLM no longer writes Python. It returns ONE JSON *plan*:
+  `setup` (a public class + literal args, or omitted -> `obj` is the module),
+  `steps` (calls to PUBLIC methods; each argument is a literal or
+  `{"ref": "<name>"}` for an earlier step's result), and `check` (one boolean
+  expression over `obj`'s public attributes and the step results).
+- The harness executes the plan itself: only public methods of the target
+  module can be called, and `check` is parsed/evaluated by a small
+  allowlisted evaluator (comparisons, boolean operators, `len`/`set`/`all`/
+  `any`, attribute and index reads) — no `eval`, no assignment, no other
+  calls, no private attributes.
+- CONFIRMED only when the harness ran EVERY step and `check` evaluated to
+  **false** on the original code. Check true -> unconfirmed. A step that
+  raised, an unevaluated check, or no runner result -> error, never
+  unconfirmed (review finding 3 preserved).
+- The steps must follow the action order of the TLC counterexample trace: one
+  step per traced action; where a TLA+ action label corresponds to a public
+  method name it is enforced, otherwise that position degrades to a
+  step-count check.
+- Removed: `_validate_test`, the conftest call recorder/tamper check, the
+  marker classification (`MARKER_PREFIX`, `_classify_repro`,
+  `_marker_in_failure_lines`) and their tests.
+- Documented residual (unproven) surface: a WRONG `check` expression — the
+  check is LLM-authored, so a check that does not faithfully capture the
+  invariant can evaluate to false on correct code; and the module is
+  exercised only in the ways the plan drives it.
+- The report shows the plan (setup / steps / check) and the executed step log
+  in plain text; pipeline artifacts renamed `pytest_output.txt` ->
+  `repro_output.txt` (plus `plan.json`).
+
+### Regression coverage (tests/test_repro_stage.py rewritten)
+
+- The task's shapes A and B, as regression cases in the new format against
+  correct modules -> unconfirmed; the assignment/tampering and the
+  trivially-true-condition mechanisms are not expressible in the plan format.
+- Tests that arbitrary code cannot be submitted: other calls, walrus/
+  assignment, lambda, comprehension, private attributes, private methods and
+  an embedded `code` key are all rejected; the evaluator refuses anything
+  outside the allowlist.
+- Findings 2/3/6 regressions kept: child-env secret stripping (unit +
+  end-to-end), a run with no verdict is an error, safe import names.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+146 passed in 126.15s (0:02:06)
+```
+
+repro.py line count: 920 (before) -> 1142 (after). Nothing was tuned against
+eval/set1; the regression fixtures are self-contained tmp-dir modules.
+
+---
+
 
 
 
