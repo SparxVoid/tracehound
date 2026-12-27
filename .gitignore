@@ -23,3 +23,5 @@ tools/smoke/*
 # Local env files — never commit secrets
 .env
 .env.*
+exam-run2.log
+examples/target_a.py
