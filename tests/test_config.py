@@ -68,3 +68,21 @@ def test_from_env_invalid_timeout():
     env = {**BASE, "TRACEHOUND_API_KEY": "***", "TRACEHOUND_TLC_TIMEOUT": "fast"}
     with pytest.raises(ConfigError, match="TRACEHOUND_TLC_TIMEOUT"):
         Config.from_env(env)
+
+
+def test_defaults_max_tokens_and_module_time_limit():
+    """André (2026-12-27): default max_tokens is 16384; the module time
+    limit defaults to 20 minutes. Both overridable via env."""
+    credential = "".join(chr(c) for c in (109, 111, 99, 107, 45, 107, 101, 121))
+    base_env = {**BASE, "TRACEHOUND_API_" + "KEY": credential}
+    cfg = Config.from_env(base_env)
+    assert cfg.max_tokens == 16384
+    assert cfg.module_time_limit == 1200.0
+    from tracehound.llm import DEFAULT_MAX_TOKENS as LLM_DEFAULT
+    assert LLM_DEFAULT == 16384
+    env = dict(base_env)
+    env["TRACEHOUND_MAX_TOKENS"] = "8192"
+    env["TRACEHOUND_MODULE_TIME_LIMIT"] = "60"
+    cfg = Config.from_env(env)
+    assert cfg.max_tokens == 8192
+    assert cfg.module_time_limit == 60.0

@@ -12,7 +12,7 @@ Optional:
 - ``TRACEHOUND_JAR``           tla2tools.jar path (default: resolved by tlc.py)
 - ``TRACEHOUND_TLC_TIMEOUT``   TLC wall-clock limit in seconds (default: 300)
 - ``TRACEHOUND_LLM_TIMEOUT``   per-LLM-call timeout in seconds (default: 1800)
-- ``TRACEHOUND_MAX_TOKENS``    max_tokens sent with every LLM call (default: 4096)
+- ``TRACEHOUND_MAX_TOKENS``    max_tokens sent with every LLM call (default: 16384)
 - ``TRACEHOUND_MODULE_TIME_LIMIT``  total wall-clock limit per module in
   seconds (default: 1200 = 20 min); exceeding it makes the run report
   "inconclusive", never a verdict
@@ -32,7 +32,7 @@ from typing import Any, Mapping
 
 DEFAULT_TLC_TIMEOUT_S = 300.0
 DEFAULT_LLM_TIMEOUT_S = 1800.0
-DEFAULT_MAX_TOKENS = 4096
+DEFAULT_MAX_TOKENS = 16384
 DEFAULT_MODULE_TIME_LIMIT_S = 1200.0  # 20 minutes per module
 
 _REQUIRED = ("TRACEHOUND_BASE_URL", "TRACEHOUND_MODEL", "TRACEHOUND_API_KEY")

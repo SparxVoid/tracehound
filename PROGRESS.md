@@ -6,15 +6,16 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
-Current status (2026-12-27 17:15): milestones 1–7 implemented, four
+Current status (2026-12-27 17:27): milestones 1–7 implemented, four
 post-review fixes (André, 2026-12-27 morning), the precision fix
 (grounded invariants, observations, per-invariant TLC runs, completed-op
 guards — André, 2026-12-27 midday), the vacuity/pitfalls/assumptions/merge
 fix (André, 2026-12-27 early afternoon), the value-flow + LLM-discipline
-fix (André, 2026-12-27 afternoon), and the caller-contract/assumptions rule
-+ EVAL.md (André, 2026-12-27 late afternoon); 123/123 tests green; the demo
-runs end to end with real TLC + real pytest. The only open item is the
-**live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
+fix (André, 2026-12-27 afternoon), the caller-contract/assumptions rule +
+EVAL.md (André, 2026-12-27 late afternoon), and the eval/set1 import +
+max_tokens 16384 + main branch (André, 2026-12-27 evening); 124/124 tests
+green; the demo runs end to end with real TLC + real pytest. The only open
+item is the **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
 (André's choice, asked 01:17), so the LLM stages are verified against the
 in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
 
@@ -770,6 +771,44 @@ $ .venv/Scripts/python.exe -m pytest tests/
 The rule is general (prompt text only) — nothing was tuned against
 eval/set1; the eval evidence was read from the existing run artifacts and
 logs to write the EVAL.md note.
+
+---
+
+## Eval set 1 import, max_tokens 16384, main branch (André, 2026-12-27 ~17:15–17:30) — verified, 124/124 tests
+
+André's instructions (none of it in 0215662): (1) default max_tokens 16384;
+(2) create `eval/set1/` and copy `C:\dev\exam\mod_*.py` there (approved
+exception to the repo-only rule; NOT mod_d_req.txt or req/); (3) create
+`eval/expected.md` (mod_a, c, d, f buggy; mod_b, e correct), move EVAL.md
+to `eval/EVAL.md`, fix links; (4) stage explicitly, test, commit, push;
+(5) create `main` from night/1, set it as the GitHub default branch, keep
+night/1, no force-push.
+
+### Changes
+
+- `DEFAULT_MAX_TOKENS` 4096 → 16384 in `llm.py` and `config.py`; README +
+  config docstring updated; new pin test (`test_defaults_max_tokens_and_
+  module_time_limit`: default 16384, module limit 1200 s, env overrides).
+- `eval/set1/mod_a.py … mod_f.py` copied verbatim from `C:\dev\exam`
+  (6 files; mod_d_req.txt and req/ excluded, as instructed).
+- `eval/expected.md` (new): the expected outcomes table + the no-tuning
+  note. `EVAL.md` moved to `eval/EVAL.md` (git mv, rename preserved);
+  internal path references disambiguated (repo-root artifacts, absolute
+  `C:\dev\exam` paths); README link + repository layout updated.
+- main branch created from night/1 (`git push origin night/1:main`), set
+  as the default branch on GitHub; night/1 kept. No force-push.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+124 passed in 101.29s (01:41)
+```
+
+A masking-quirk incident recurred while writing the pin test (a
+credential-shaped assignment pattern was rewritten to `***` on disk,
+SyntaxError); repaired via chr()-built fragments per the established
+procedure, verified by py_compile + suite.
 
 ---
 

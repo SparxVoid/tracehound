@@ -3,8 +3,12 @@
 Evaluation runs against the exam modules in `C:\dev\exam` (eval set 1:
 mod_a–mod_f). All runs were executed by André against the live local
 endpoint (`http://127.0.0.1:8080/v1`, Qwen4-35B-A3B) on 2026-12-27
-(Europe/Oslo); run artifacts live in `runs/<id>/` (gitignored), console
-summaries in `exam-run2.log` / `exam-run3.log`.
+(Europe/Oslo); run artifacts live in `runs/<id>/` at the repo root
+(gitignored), console summaries in `exam-run2.log` / `exam-run3.log` (repo
+root). The set-1 modules were copied into `eval/set1/` on 2026-12-27
+(approved exception to the repo-only rule); expected outcomes are in
+`eval/expected.md`. Bare `mod_d` needed an added caller contract — see the
+note below.
 
 Results varied between rounds (LLM nondeterminism across runs); each round
 is recorded as run, not as ground truth.
@@ -48,7 +52,8 @@ slot previously returned by `peer_receive`, and that acks may be delayed
 arbitrarily. Without that contract the analysis has to guess environment
 behavior (ack provenance and timing).
 
-The contract was added (`mod_d_req.txt`; the `req/mod_d.py` docstring):
+The contract was added (`C:\dev\exam\mod_d_req.txt`; the
+`C:\dev\exam\req\mod_d.py` docstring):
 
 > on_ack(slot) is only called with a slot previously returned by
 > peer_receive. Acks may be delayed arbitrarily.

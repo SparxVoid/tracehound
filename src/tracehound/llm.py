@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_TIMEOUT_S = 1800.0
-DEFAULT_MAX_TOKENS = 4096
+DEFAULT_MAX_TOKENS = 16384
 RETRIABLE_STATUS = {429, 500, 502, 503, 504}
 
 _log = logging.getLogger("tracehound.llm")

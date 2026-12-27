@@ -87,7 +87,7 @@ as **assumptions**: they become action guards (and entries in the report's
 assumptions list), never invariants to check — an invariant states a
 property the code must guarantee, not a property the caller promises.
 Without a stated contract, the modeler has to guess environment behavior.
-See EVAL.md for an evaluation in which a module needed an added caller
+See eval/EVAL.md for an evaluation in which a module needed an added caller
 contract.
 
 ## Scope
@@ -138,7 +138,7 @@ Optional: `TRACEHOUND_JAVA` (java executable, default `java`),
 `TRACEHOUND_JAR` (tla2tools.jar path, default `tools/tla2tools.jar`
 relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300),
 `TRACEHOUND_LLM_TIMEOUT` (per-call seconds, default 1800),
-`TRACEHOUND_MAX_TOKENS` (sent with every LLM call, default 4096),
+`TRACEHOUND_MAX_TOKENS` (sent with every LLM call, default 16384),
 `TRACEHOUND_MODULE_TIME_LIMIT` (total seconds per module, default 1200 =
 20 min; exceeding it reports *inconclusive*, never a verdict).
 
@@ -171,6 +171,8 @@ src/tracehound/      the pipeline (cli, config, llm, model, spec, tlc,
                      repro, report, pipeline)
 tests/               unit + integration tests, TLC fixtures, mock LLM server
 examples/            demo modules (retry/ACK with a known bug)
+eval/                eval set 1 modules (eval/set1/), expected outcomes
+                     (expected.md), evaluation log (EVAL.md)
 tools/               tla2tools.jar + fetch script + preflight smoke specs
 runs/                generated run artifacts (gitignored)
 ```
