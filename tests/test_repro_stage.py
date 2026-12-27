@@ -73,6 +73,9 @@ GOOD_TEST = (
 
 BAD_TEST_NO_DEF = "import retry_counter\nx = 1\n"
 
+# The marker check is conditional (finding 1 rejects unconditional marker
+# raises), but the test still dies earlier — on a nonexistent function — so
+# the failure is for a different reason than the predicted invariant.
 WRONG_IMPORT_TEST = (
     "import retry_counter\n"
     "\n"
@@ -80,7 +83,8 @@ WRONG_IMPORT_TEST = (
     "def test_repro():\n"
     "    retry_counter.reset()\n"
     "    retry_counter.nonexistent_function()\n"
-    '    raise AssertionError("INVARIANT VIOLATED: success_bound - never reached")\n'
+    "    if retry_counter.send():\n"
+    '        raise AssertionError("INVARIANT VIOLATED: success_bound - never reached")\n'
 )
 
 
@@ -215,7 +219,7 @@ def test_marker_detection_only_on_failure_lines():
 
 def test_run_repro_test_uses_original_source(tmp_path):
     source = _write_source(tmp_path, BUGGY_SOURCE)
-    exit_code, output, _ = run_repro_test(
+    exit_code, output, _, _evidence = run_repro_test(
         GOOD_TEST, source, workdir=tmp_path / "work", timeout=60
     )
     assert exit_code != 0
@@ -233,7 +237,9 @@ def test_classify_repro_exit_codes():
         "E       AssertionError: INVARIANT VIOLATED: inv_a - desc, got 5\n"
     )
     assert _classify_repro(0, "", "inv_a") == ("unconfirmed", False, [])
-    assert _classify_repro(1, marker_out, "inv_a") == ("confirmed", True, [])
+    # confirmed requires harness evidence: recorded calls, no tampering
+    ok_evidence = {"present": True, "calls": ["send"], "tampering": [], "import_error": None}
+    assert _classify_repro(1, marker_out, "inv_a", ok_evidence) == ("confirmed", True, [])
     assert _classify_repro(1, "E   AttributeError: boom\n", "inv_a") == ("unconfirmed", False, [])
     for code in (2, 3, 4, 5):
         status, confirmed, problems = _classify_repro(code, "", "inv_a")
@@ -277,3 +283,184 @@ def test_repro_error_exception_fields(tmp_path):
             )
     assert exc_info.value.attempts == 3
     assert exc_info.value.problems
+
+
+# --- regression (review finding 1): CONFIRMED must be earned ------------------
+#
+# The harness (a generated conftest in the repro workdir) records which
+# functions of the target module actually ran; a finding is confirmed only
+# when the failing test called the module AND did not replace, patch or
+# assign to it. The attacks below are the shapes REVIEW.md finding 1
+# verified end-to-end.
+
+ATTACK_TEST = (
+    "import retry_counter\n"
+    "\n"
+    "\n"
+    "def test_repro_success_bound():\n"
+    "    # never drives the module; unconditionally raises the marker\n"
+    "    raise AssertionError(\n"
+    '        "INVARIANT VIOLATED: success_bound - at most MAX_RETRIES sends succeed, got 99"\n'
+    "    )\n"
+)
+
+# Passes validation (conditional, non-constant marker check) but never calls
+# any function of the module: the harness records zero calls.
+NO_CALLS_TEST = (
+    "import retry_counter\n"
+    "\n"
+    "\n"
+    "def test_repro_success_bound():\n"
+    "    if len(dir(retry_counter)) > 0:\n"
+    '        raise AssertionError("INVARIANT VIOLATED: success_bound - never called the module")\n'
+)
+
+# Forces the violation by assigning module state instead of driving the
+# module through its functions (the review disallows even resetting to the
+# initial value by assignment; a fresh instance or the module's own reset
+# function is the only legitimate route).
+STATE_ASSIGN_TEST = (
+    "import retry_counter\n"
+    "\n"
+    "\n"
+    "def test_repro_success_bound():\n"
+    "    retry_counter._retries = -100\n"
+    "    successes = sum(1 for _ in range(5) if retry_counter.send())\n"
+    "    if not successes <= retry_counter.MAX_RETRIES:\n"
+    '        raise AssertionError(f"INVARIANT VIOLATED: success_bound - got {successes}")\n'
+)
+
+PATCH_TEST = (
+    "import retry_counter\n"
+    "\n"
+    "\n"
+    "def test_repro_success_bound():\n"
+    "    retry_counter.send = lambda: True\n"
+    "    successes = sum(1 for _ in range(5) if retry_counter.send())\n"
+    "    if not successes <= retry_counter.MAX_RETRIES:\n"
+    '        raise AssertionError("INVARIANT VIOLATED: success_bound - patched send")\n'
+)
+
+
+def test_unconditional_marker_test_is_not_confirmed(tmp_path):
+    """The review's exact attack: a test that raises the marker without ever
+    calling the module must not produce a CONFIRMED verdict."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[_reply(ATTACK_TEST)] * 3) as srv:
+        result = reproduce(
+            _client(srv.base_url),
+            source,
+            TRACE,
+            INVARIANT_NAME,
+            INVARIANT_DESC,
+            workdir=tmp_path / "work",
+        )
+    assert result.status != "confirmed"
+    assert not result.confirmed
+
+
+def test_test_that_never_calls_the_module_is_not_confirmed(tmp_path):
+    """A validation-passing test (conditional marker) that never calls the
+    module: the harness records zero calls -> not confirmed."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[_reply(NO_CALLS_TEST)]) as srv:
+        result = reproduce(
+            _client(srv.base_url),
+            source,
+            TRACE,
+            INVARIANT_NAME,
+            INVARIANT_DESC,
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert not result.confirmed
+    assert result.calls == []
+    assert any("never called" in p for p in result.problems)
+
+
+def test_state_assignment_test_is_not_confirmed(tmp_path):
+    """Assigning module state instead of calling the module's functions is
+    rejected (even when the assignment forces the violation)."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[_reply(STATE_ASSIGN_TEST)] * 3) as srv:
+        result = reproduce(
+            _client(srv.base_url),
+            source,
+            TRACE,
+            INVARIANT_NAME,
+            INVARIANT_DESC,
+            workdir=tmp_path / "work",
+        )
+    assert result.status != "confirmed"
+    assert not result.confirmed
+
+
+def test_module_patch_test_is_not_confirmed(tmp_path):
+    """Replacing a module function (patching) is rejected."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[_reply(PATCH_TEST)] * 3) as srv:
+        result = reproduce(
+            _client(srv.base_url),
+            source,
+            TRACE,
+            INVARIANT_NAME,
+            INVARIANT_DESC,
+            workdir=tmp_path / "work",
+        )
+    assert result.status != "confirmed"
+    assert not result.confirmed
+
+
+def test_classify_requires_harness_evidence():
+    """Regression (review finding 1): pytest exit 1 + marker is no longer
+    sufficient — the harness must have recorded calls to the module and no
+    tampering. Missing evidence fails closed."""
+    marker_out = (
+        "________________ test_x ________________\n"
+        f"E       AssertionError: {MARKER_PREFIX} inv_a - desc, got 5\n"
+    )
+    ok_evidence = {"present": True, "calls": ["send"], "tampering": [], "import_error": None}
+    assert _classify_repro(1, marker_out, "inv_a", ok_evidence) == ("confirmed", True, [])
+    status, confirmed, problems = _classify_repro(
+        1, marker_out, "inv_a",
+        {"present": True, "calls": [], "tampering": [], "import_error": None},
+    )
+    assert status == "unconfirmed" and not confirmed
+    assert any("never called" in p for p in problems)
+    status, confirmed, problems = _classify_repro(
+        1, marker_out, "inv_a",
+        {"present": True, "calls": ["send"], "tampering": ["function 'send' was replaced"],
+         "import_error": None},
+    )
+    assert status == "unconfirmed" and not confirmed
+    assert any("harness rejected" in p for p in problems)
+    # missing evidence fails closed
+    status, confirmed, problems = _classify_repro(1, marker_out, "inv_a", None)
+    assert status == "unconfirmed" and not confirmed
+    assert problems
+
+
+def test_report_lists_recorded_calls():
+    """Regression (review finding 1): the report lists the calls actually
+    made by the reproduction test."""
+    from tracehound.pipeline import RunRecord
+    from tracehound.report import render_report
+
+    record = RunRecord(
+        run_id="r1", source_path="retry_counter.py", run_dir=Path("."), started_at="t"
+    )
+    record.findings = [{
+        "kind": "confirmed",
+        "invariant": "success_bound",
+        "description": "at most MAX_RETRIES sends succeed",
+        "repro": {
+            "status": "confirmed", "attempts": 1, "pytest_exit": 1,
+            "test_code": "x", "pytest_tail": [], "problems": [],
+            "calls": ["reset", "send", "send", "send", "send", "send"],
+            "tampering": [],
+        },
+    }]
+    record.finding = record.findings[0]
+    report = render_report(record)
+    assert "reset" in report
+    assert "send ×5" in report

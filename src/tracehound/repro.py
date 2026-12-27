@@ -13,10 +13,31 @@ original code for the *predicted reason* — i.e. pytest exits non-zero AND
 the failure line (`E ...`) carries the invariant marker. A passing test, or
 a failure for any other reason (import error, exception, different assert),
 is **unconfirmed** and the report says so.
+
+The harness also *earns* the verdict (review finding 1): run_repro_test
+installs a generated conftest.py in the workdir that wraps every function
+of the target module with a call recorder and checks at session end that
+the module was not replaced, patched or assigned to. A failing run with
+the marker is confirmed only when the harness recorded calls to the
+module's functions AND detected no tampering; no recorded calls means no
+confirmation. Validation rejects tests that raise the marker
+unconditionally, that patch/replace the module, or that assign to its
+state instead of calling its functions.
+
+What this still cannot prove: that the recorded calls correspond to the
+TLC counterexample trace (the test may drive the module in a different
+order or with different arguments); that the module was exercised in every
+relevant respect (the recorder only sees calls through the module's
+namespace — exec/ctypes/subprocess side channels are out of scope); or that
+the invariant holds for inputs the trace never produced. CONFIRMED means
+"the real module, driven by harness-recorded calls, failed for the
+predicted reason" — not a proof about untested behaviour.
 """
 
 from __future__ import annotations
 
+import ast
+import json
 import os
 import subprocess
 import sys
@@ -53,6 +74,11 @@ class ReproResult:
     attempts: int = 0
     problems: list[str] = field(default_factory=list)
     duration_s: float = 0.0
+    # Harness call-recorder evidence (review finding 1): which functions of
+    # the target module actually ran during the test, and any tampering the
+    # harness detected. Empty calls + confirmed=False is the honest state.
+    calls: list[str] = field(default_factory=list)
+    tampering: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +90,8 @@ class ReproResult:
             "problems": self.problems,
             "test_code": self.test_code,
             "pytest_output_tail": self.pytest_output[-1500:],
+            "calls": self.calls,
+            "tampering": self.tampering,
         }
 
 
@@ -85,8 +113,19 @@ Hard rules:
   using its real functions/classes. Prefer direct calls; use threads only if
   the trace semantics require interleaving, and keep them bounded and
   deterministic.
-- Reset any module-level state the test touches before driving it (the module
-  may keep global state between calls).
+- Reset module-level state ONLY by calling the module's own reset function
+  if it has one, or by using a fresh instance. Never reset by assignment:
+  the harness rejects "mod.attr = ..." and any other state injection, even
+  a reset to the initial value.
+- Define EXACTLY ONE test function.
+- The invariant check must be CONDITIONAL: the marker AssertionError may
+  only be raised inside a non-constant condition over values the module
+  produced. Raising the marker unconditionally is rejected.
+- Never replace, patch or reload the module or its functions (no
+  monkeypatch/mock/patch/setattr/reload/sys.modules tricks). The harness
+  records every call to the module's functions and checks that the module
+  was not tampered with; a test that never calls the module, or that
+  patches it, cannot confirm anything.
 - End the test with the invariant check as a distinctive failure:
       if not <invariant_condition>:
           raise AssertionError(f"{MARKER_PREFIX} <name> - <description>, got <actual>")
@@ -130,20 +169,199 @@ def _format_trace(trace: list[TraceState]) -> str:
     return "\n".join(lines)
 
 
-def _validate_test(code: str, import_name: str, marker: str) -> list[str]:
+def _module_alias_names(tree: ast.AST, import_name: str) -> set[str]:
+    """Names the test binds to the target module object ("import X [as Y]")."""
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == import_name:
+                    aliases.add(alias.asname or import_name)
+    return aliases
+
+
+def _attribute_base(node: ast.AST) -> str | None:
+    """Root name of an attribute chain: a.b.c -> "a"."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    if isinstance(node, ast.Name):
+        return node.id
+    return None
+
+
+def _targets_module(node: ast.expr, aliases: set[str], import_name: str) -> bool:
+    """True when an expression names the target module: the module object
+    itself (via an import alias), or a dotted import path string such as
+    "retry_counter.send"."""
+    if isinstance(node, ast.Name):
+        return node.id in aliases
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value == import_name or node.value.startswith(import_name + ".")
+    return False
+
+
+def _is_constant_expr(node: ast.AST) -> bool:
+    """True for expressions with a fixed truth value (True, 1 == 1, not False)."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Not, ast.USub, ast.UAdd)):
+        return _is_constant_expr(node.operand)
+    if isinstance(node, ast.BoolOp):
+        return all(_is_constant_expr(v) for v in node.values)
+    if isinstance(node, ast.Compare):
+        return all(_is_constant_expr(x) for x in (node.left, *node.comparators))
+    return False
+
+
+def _node_in_block(node: ast.AST, block: list[ast.stmt]) -> bool:
+    return any(node is n for stmt in block for n in ast.walk(stmt))
+
+
+def _marker_raise_is_conditional(node: ast.AST, parents: dict) -> bool:
+    """True when the node is lexically nested inside a non-constant if/while
+    block — i.e. it only executes under a condition, not unconditionally."""
+    cur: ast.AST = node
+    while cur in parents:
+        parent = parents[cur]
+        if isinstance(parent, (ast.If, ast.While)) and not _is_constant_expr(parent.test):
+            if isinstance(parent, ast.If):
+                blocks = [parent.body, parent.orelse]
+            else:
+                blocks = [parent.body]
+            if any(_node_in_block(cur, b) for b in blocks):
+                return True
+        cur = parent
+    return False
+
+
+def _validate_test(code: str, import_name: str) -> list[str]:
+    """Structural validation of generated test code (review finding 1).
+
+    Beyond the string checks, the AST is inspected so that a test cannot:
+    raise the marker unconditionally, assign to the module under test
+    (including resetting its state by assignment), rebind or delete the
+    module name, or patch/replace/reload it. Tests that do any of this are
+    rejected and fed back to the LLM; the harness call recorder (a
+    conftest generated into the workdir) enforces the same rules
+    dynamically at run time.
+    """
     problems: list[str] = []
     if not code.strip():
         return ["test_code is empty"]
-    if "def test_" not in code:
-        problems.append("test_code must define a 'def test_...' function")
     if f"import {import_name}" not in code and f"from {import_name}" not in code:
         problems.append(f'test_code must import the module as "{import_name}"')
     if MARKER_PREFIX not in code:
         problems.append(f'test_code must raise AssertionError with the marker "{MARKER_PREFIX} <name> - ..."')
     try:
-        compile(code, "<test_code>", "exec")
+        tree = ast.parse(code)
     except SyntaxError as exc:
         problems.append(f"test_code is not valid Python: {exc}")
+        return problems
+    test_funcs = [
+        n for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and n.name.startswith("test_")
+    ]
+    if len(test_funcs) != 1:
+        problems.append(
+            f"test_code must define exactly one 'def test_...' function "
+            f"(found {len(test_funcs)})"
+        )
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Raise):
+            segment = ast.get_source_segment(code, node) or ""
+            if MARKER_PREFIX in segment and not _marker_raise_is_conditional(node, parents):
+                problems.append(
+                    "the invariant check must be conditional: the AssertionError "
+                    f'carrying the marker "{MARKER_PREFIX}" may only be raised '
+                    "inside a non-constant condition over values the module "
+                    "produced (e.g. 'if not <observed> <= <bound>:'); an "
+                    "unconditional raise is rejected"
+                )
+        elif isinstance(node, ast.Assert):
+            segment = ast.get_source_segment(code, node) or ""
+            if MARKER_PREFIX in segment and _is_constant_expr(node.test):
+                problems.append(
+                    "an assert carrying the invariant marker must have a "
+                    "non-constant condition"
+                )
+    aliases = _module_alias_names(tree, import_name)
+    if aliases:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Attribute) and _attribute_base(target) in aliases:
+                        problems.append(
+                            f"the test must not assign to the module under test "
+                            f"('{ast.unparse(target)}'): drive the module through "
+                            "its functions, or use a fresh instance; injecting "
+                            "state by assignment (even a reset to the initial "
+                            "value) is rejected"
+                        )
+                        break
+                    if isinstance(target, ast.Name) and target.id in aliases:
+                        problems.append(f"the test must not rebind the module name '{target.id}'")
+                        break
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if isinstance(target, ast.Attribute) and _attribute_base(target) in aliases:
+                        problems.append(
+                            "the test must not delete attributes of the module under test"
+                        )
+                        break
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id == "setattr":
+                    if node.args and _targets_module(node.args[0], aliases, import_name):
+                        problems.append("setattr() on the module under test is rejected")
+                elif isinstance(func, ast.Attribute):
+                    attr = func.attr
+                    if attr in ("setattr", "patch") and node.args and _targets_module(
+                        node.args[0], aliases, import_name
+                    ):
+                        problems.append(
+                            f"{attr}(...) targeting the module under test is "
+                            "rejected: the test must drive the real module, not "
+                            "replace its functions"
+                        )
+                    elif (
+                        attr == "object"
+                        and isinstance(func.value, ast.Attribute)
+                        and func.value.attr == "patch"
+                        and node.args
+                        and _targets_module(node.args[0], aliases, import_name)
+                    ):
+                        problems.append(
+                            "patch.object(...) on the module under test is rejected"
+                        )
+                    elif attr == "reload" and node.args and _targets_module(
+                        node.args[0], aliases, import_name
+                    ):
+                        problems.append("reloading the module under test is rejected")
+    sys_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "sys":
+                    sys_aliases.add(alias.asname or "sys")
+    if sys_aliases:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Attribute)
+                        and target.value.attr == "modules"
+                        and _attribute_base(target.value) in sys_aliases
+                    ):
+                        problems.append("the test must not replace entries in sys.modules")
+                        break
     return problems
 
 
@@ -154,7 +372,10 @@ def _marker_in_failure_lines(output: str, marker_name: str) -> bool:
 
 
 def _classify_repro(
-    pytest_exit: int | None, output: str, invariant_name: str
+    pytest_exit: int | None,
+    output: str,
+    invariant_name: str,
+    evidence: dict | None = None,
 ) -> tuple[str, bool, list[str]]:
     """Apply the confirmation rule to a pytest run.
 
@@ -163,11 +384,40 @@ def _classify_repro(
     tests collected. Only 0 and 1 are verdicts; anything else (or no exit
     code at all, e.g. a timeout) is a tool error and must NOT be reported as
     "unconfirmed" — the run simply produced no verdict.
+
+    A failing run whose failure line carries the marker is confirmed only
+    when the harness evidence shows the test actually called the target
+    module and did not tamper with it (review finding 1). Missing evidence
+    fails closed: no recorded calls means no confirmation.
     """
     if pytest_exit == 0:
         return "unconfirmed", False, []
     if pytest_exit == 1:
         if _marker_in_failure_lines(output, invariant_name):
+            ev = evidence or {}
+            tampering = [str(t) for t in (ev.get("tampering") or [])]
+            if tampering:
+                return "unconfirmed", False, [
+                    f"harness rejected the test: {t}" for t in tampering
+                ]
+            if ev.get("import_error"):
+                return "unconfirmed", False, [
+                    f"the harness could not load the target module: {ev['import_error']}; "
+                    "the test cannot have driven the real module"
+                ]
+            if not ev.get("present"):
+                return "unconfirmed", False, [
+                    "the harness recorded no evidence for this run "
+                    "(module_calls.json missing); CONFIRMED requires "
+                    "harness-recorded calls to the module"
+                ]
+            calls = [str(c) for c in (ev.get("calls") or [])]
+            if not calls:
+                return "unconfirmed", False, [
+                    "the test never called any function of the target module "
+                    "(the harness recorded 0 calls); a CONFIRMED verdict "
+                    "requires the test to drive the real module"
+                ]
             return "confirmed", True, []
         return "unconfirmed", False, []
     if pytest_exit is None:
@@ -175,6 +425,170 @@ def _classify_repro(
     else:
         detail = f"pytest tool error (exit code {pytest_exit})"
     return "error", False, [f"{detail}; the run produced no confirmation verdict"]
+
+
+_CONFTEST_TEMPLATE = '''\
+"""tracehound harness call-recorder — generated by the repro stage.
+
+Not part of the analyzed module and not LLM code. It loads the target
+module, wraps every top-level function and every top-level class method
+with a call recorder, and writes the recorded calls plus a tamper check to
+module_calls.json. The harness uses this evidence to decide whether a
+CONFIRMED verdict is earned (review finding 1): the failing test must have
+called the module's functions, and the module must not have been replaced,
+patched or assigned to by the test.
+"""
+import functools
+import importlib
+import json
+import sys
+import types as _types
+from pathlib import Path
+
+_IMPORT_NAME = __IMPORT_NAME__
+_LOG_PATH = Path(__file__).resolve().parent / "module_calls.json"
+
+_state = {
+    "calls": [],
+    "tampering": [],
+    "import_error": None,
+    "module": None,
+    "wrapped": {},
+    "class_wrappers": {},
+}
+
+
+def _record(label):
+    _state["calls"].append(label)
+
+
+def _make_wrapper(fn, label):
+    if getattr(fn, "_tracehound_recorded", False):
+        return fn
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        _record(label)
+        return fn(*args, **kwargs)
+
+    wrapper._tracehound_recorded = True
+    return wrapper
+
+
+def _load_and_wrap():
+    try:
+        mod = importlib.import_module(_IMPORT_NAME)
+    except BaseException as exc:  # never take pytest down with the recorder
+        _state["import_error"] = type(exc).__name__ + ": " + str(exc)
+        return
+    _state["module"] = mod
+    try:
+        for name, obj in list(vars(mod).items()):
+            if isinstance(obj, _types.FunctionType):
+                wrapper = _make_wrapper(obj, name)
+                setattr(mod, name, wrapper)
+                _state["wrapped"][name] = wrapper
+        for name, obj in list(vars(mod).items()):
+            if isinstance(obj, type) and getattr(obj, "__module__", None) == _IMPORT_NAME:
+                for attr, member in list(vars(obj).items()):
+                    if isinstance(member, _types.FunctionType):
+                        wrapper = _make_wrapper(member, name + "." + attr)
+                        setattr(obj, attr, wrapper)
+                        _state["class_wrappers"].setdefault(name, {})[attr] = wrapper
+    except BaseException as exc:
+        _state["tampering"].append(
+            "recorder failure: " + type(exc).__name__ + ": " + str(exc)
+        )
+
+
+def _write_log():
+    tampering = list(_state["tampering"])
+    mod = _state["module"]
+    if mod is not None:
+        if sys.modules.get(_IMPORT_NAME) is not mod:
+            tampering.append("the test replaced the target module object (sys.modules)")
+        for name, wrapper in _state["wrapped"].items():
+            if getattr(mod, name, None) is not wrapper:
+                tampering.append(
+                    "module function '" + name + "' was replaced by the test"
+                )
+        for cls_name, methods in _state["class_wrappers"].items():
+            cls = getattr(mod, cls_name, None)
+            if not isinstance(cls, type):
+                tampering.append("class '" + cls_name + "' was replaced by the test")
+                continue
+            for attr, wrapper in methods.items():
+                if getattr(cls, attr, None) is not wrapper:
+                    tampering.append(
+                        "class '" + cls_name + "' method '" + attr
+                        + "' was replaced by the test"
+                    )
+    try:
+        _LOG_PATH.write_text(
+            json.dumps(
+                {
+                    "import_name": _IMPORT_NAME,
+                    "calls": _state["calls"],
+                    "tampering": tampering,
+                    "import_error": _state["import_error"],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except BaseException:
+        pass
+
+
+def pytest_configure(config):
+    try:
+        _load_and_wrap()
+    except BaseException as exc:
+        _state["tampering"].append(
+            "recorder setup failure: " + type(exc).__name__ + ": " + str(exc)
+        )
+
+
+def pytest_sessionfinish(session, exitstatus):
+    try:
+        _write_log()
+    except BaseException:
+        pass
+'''
+
+
+def _module_import_name(source_path: Path) -> str:
+    """The module name the generated test must import the target by."""
+    return source_path.stem
+
+
+def _write_conftest(workdir: Path, import_name: str) -> None:
+    (workdir / "conftest.py").write_text(
+        _CONFTEST_TEMPLATE.replace("__IMPORT_NAME__", repr(import_name)),
+        encoding="utf-8",
+    )
+
+
+def _read_evidence(workdir: Path) -> dict:
+    """Read the harness call-recorder evidence for a repro run.
+
+    A missing or unreadable log means no evidence: callers must fail closed
+    (no recorded calls -> no confirmation).
+    """
+    evidence = {"present": False, "calls": [], "tampering": [], "import_error": None}
+    log = Path(workdir) / "module_calls.json"
+    if not log.is_file():
+        return evidence
+    try:
+        data = json.loads(log.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return evidence
+    evidence["present"] = True
+    evidence["calls"] = [str(c) for c in data.get("calls", [])]
+    evidence["tampering"] = [str(t) for t in data.get("tampering", [])]
+    error = data.get("import_error")
+    evidence["import_error"] = str(error) if error else None
+    return evidence
 
 
 def build_repro_test(
@@ -194,8 +608,7 @@ def build_repro_test(
     source = source_path.read_text(encoding="utf-8")
     lines = source.splitlines()
     numbered = "\n".join(f"L{i}: {line}" for i, line in enumerate(lines, start=1))
-    import_name = source_path.stem
-    marker = f"{MARKER_PREFIX} {invariant_name}"
+    import_name = _module_import_name(source_path)
     system = SYSTEM_PROMPT_TEMPLATE.replace("{import_name}", import_name).replace(
         "{MARKER_PREFIX}", MARKER_PREFIX
     )
@@ -222,7 +635,7 @@ def build_repro_test(
             if not isinstance(payload, dict) or not isinstance(payload.get("test_code"), str):
                 problems = ["reply must be a JSON object with a 'test_code' string"]
             else:
-                problems = _validate_test(payload["test_code"], import_name, marker)
+                problems = _validate_test(payload["test_code"], import_name)
                 if not problems:
                     return payload["test_code"], attempt
         if attempt < max_attempts:
@@ -243,19 +656,30 @@ def run_repro_test(
     *,
     workdir: str | Path,
     timeout: float = DEFAULT_REPRO_TIMEOUT_S,
-) -> tuple[int | None, str, float]:
-    """Execute the generated test against the original source. Returns (exit, output, duration).
+) -> tuple[int | None, str, float, dict]:
+    """Execute the generated test against the original source.
+
+    Returns ``(exit, output, duration, evidence)``; ``evidence`` is the
+    harness call-recorder record for the run (see ``_read_evidence``).
 
     All paths are resolved to absolute before the subprocess starts: the
     child runs with cwd=workdir, so a relative test-file path would resolve
     against the child's cwd and pytest would exit 4 ("file or directory not
     found") whenever the caller passed a relative runs dir.
+
+    A generated conftest.py (the harness call recorder, review finding 1)
+    is installed in the workdir before the run; a stale module_calls.json
+    from an earlier run is removed so evidence can never be inherited.
     """
     workdir = Path(workdir).resolve()
     source_path = Path(source_path).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     test_file = workdir / "test_repro.py"
     test_file.write_text(test_code, encoding="utf-8")
+    stale_log = workdir / "module_calls.json"
+    if stale_log.exists():
+        stale_log.unlink()
+    _write_conftest(workdir, _module_import_name(source_path))
     env = dict(os.environ)
     existing = env.get("PYTHONPATH")
     source_dir = str(source_path.parent)
@@ -283,9 +707,14 @@ def run_repro_test(
             env=env,
         )
         output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        return proc.returncode, output, time.monotonic() - start
+        return proc.returncode, output, time.monotonic() - start, _read_evidence(workdir)
     except subprocess.TimeoutExpired:
-        return None, f"pytest exceeded its timeout of {timeout}s", time.monotonic() - start
+        return (
+            None,
+            f"pytest exceeded its timeout of {timeout}s",
+            time.monotonic() - start,
+            _read_evidence(workdir),
+        )
 
 
 def reproduce(
@@ -321,10 +750,12 @@ def reproduce(
             problems=exc.problems,
             duration_s=time.monotonic() - start,
         )
-    pytest_exit, output, duration = run_repro_test(
+    pytest_exit, output, duration, evidence = run_repro_test(
         test_code, source_path, workdir=workdir, timeout=timeout
     )
-    status, confirmed, problems = _classify_repro(pytest_exit, output, invariant_name)
+    status, confirmed, problems = _classify_repro(
+        pytest_exit, output, invariant_name, evidence
+    )
     return ReproResult(
         test_code=test_code,
         marker=marker,
@@ -335,4 +766,6 @@ def reproduce(
         attempts=attempts_used,
         problems=problems,
         duration_s=time.monotonic() - start,
+        calls=[str(c) for c in evidence.get("calls", [])],
+        tampering=[str(t) for t in evidence.get("tampering", [])],
     )

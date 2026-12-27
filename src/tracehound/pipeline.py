@@ -312,6 +312,8 @@ def run_pipeline(
                         "test_code": result.test_code,
                         "pytest_tail": (result.pytest_output or "").strip().splitlines()[-25:],
                         "problems": result.problems,
+                        "calls": result.calls,
+                        "tampering": result.tampering,
                     },
                 })
             except BudgetExceeded:
