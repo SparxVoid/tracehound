@@ -130,6 +130,8 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(MODEL_JSON),
+        json.dumps({"verdict": "accept",
+                    "reason": "the module docstring states the invariant explicitly"}),
         json.dumps({"tla": SPEC_TLA, "cfg": CFG}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
@@ -149,11 +151,10 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
     assert record["stages"]["spec"]["tlc_status"] == "violation"
     # regression (fix 3): the violated invariant is named, not a bare "Inv"
     assert record["stages"]["spec"]["tlc_invariant"] == "acked_not_pending"
-    assert record["finding"] == {
-        "kind": "confirmed",
-        "invariant": "acked_not_pending",
-        "description": "an acked message must never remain in the buffer",
-    }
+    # findings now carry verification/trace/repro detail too — check the core
+    assert record["finding"]["kind"] == "confirmed"
+    assert record["finding"]["invariant"] == "acked_not_pending"
+    assert record["finding"]["description"] == "an acked message must never remain in the buffer"
 
     # the counterexample trace ends with the acked message still buffered
     spec_json = json.loads((run_dir / "spec" / "spec.json").read_text(encoding="utf-8"))
@@ -167,7 +168,7 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
     assert "CONFIRMED" in report
     assert "acked_not_pending" in report
 
-    pytest_out = (run_dir / "repro" / "pytest_output.txt").read_text(encoding="utf-8")
+    pytest_out = (run_dir / "repro" / "acked_not_pending" / "pytest_output.txt").read_text(encoding="utf-8")
     assert "INVARIANT VIOLATED: acked_not_pending" in pytest_out
     # the demo module itself was not modified by the run
     original = DEMO_SOURCE.read_text(encoding="utf-8")

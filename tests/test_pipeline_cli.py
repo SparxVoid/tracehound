@@ -15,7 +15,15 @@ import pytest
 from tracehound.cli import main
 from mock_llm import MockLLMServer
 
+# Fixture sources carry their requirement in a module docstring: invariants
+# must cite an explicit requirement (docstring or requirements file), never
+# ordinary code lines. The triple quotes below are written escaped so the
+# fixture string stays valid Python.
 BUGGY_SOURCE = """\
+\"\"\"Retry counter module.
+
+REQUIREMENT: at most MAX_RETRIES sends succeed.
+\"\"\"
 MAX_RETRIES = 3
 _retries = 0
 
@@ -35,23 +43,28 @@ def reset():
 
 FIXED_SOURCE = BUGGY_SOURCE.replace("MAX_RETRIES + 1", "MAX_RETRIES")
 
+# Adversarial grounding verdict used by the pipeline tests.
+VERIFY_ACCEPT = json.dumps(
+    {"verdict": "accept", "reason": "the docstring states the bound explicitly"}
+)
+
 # Valid model JSON for BUGGY_SOURCE (line numbers verified against the source).
 MODEL_JSON = {
     "states": [
         {"name": "MAX_RETRIES", "description": "Configured retry bound.",
-         "citations": [{"start_line": 1, "end_line": 1}]},
+         "citations": [{"start_line": 5, "end_line": 5}]},
         {"name": "_retries", "description": "Counter of send attempts.",
-         "citations": [{"start_line": 2, "end_line": 2}]},
+         "citations": [{"start_line": 6, "end_line": 6}]},
     ],
     "events": [
         {"name": "send", "description": "Attempts a send, incrementing the retry counter.",
-         "citations": [{"start_line": 5, "end_line": 10}]},
+         "citations": [{"start_line": 9, "end_line": 14}]},
         {"name": "reset", "description": "Resets the retry counter.",
-         "citations": [{"start_line": 13, "end_line": 15}]},
+         "citations": [{"start_line": 17, "end_line": 19}]},
     ],
     "invariants": [
         {"name": "success_bound", "description": "at most MAX_RETRIES sends succeed",
-         "citations": [{"start_line": 8, "end_line": 10}]},
+         "citations": [{"start_line": 3, "end_line": 3}]},
     ],
     "notes": "",
 }
@@ -110,6 +123,7 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(MODEL_JSON),
+        VERIFY_ACCEPT,  # adversarial grounding check for success_bound
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
@@ -124,11 +138,13 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
     assert [i["name"] for i in model["invariants"]] == ["success_bound"]
     assert (run_dir / "spec" / "Model.tla").read_text(encoding="utf-8") == VIOLATING_TLA
     assert (run_dir / "spec" / "Model.cfg").read_text(encoding="utf-8") == CFG
-    assert (run_dir / "repro" / "test_repro.py").is_file()
-    assert (run_dir / "repro" / "pytest_output.txt").is_file()
+    # repro lives under repro/<invariant>/ now (one dir per violated invariant)
+    assert (run_dir / "repro" / "success_bound" / "test_repro.py").is_file()
+    assert (run_dir / "repro" / "success_bound" / "pytest_output.txt").is_file()
     # pipeline record
     record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
     assert record["stages"]["model"]["status"] == "ok"
+    assert record["stages"]["model"]["verification"]["success_bound"]["grounded"] is True
     assert record["stages"]["spec"]["tlc_status"] == "violation"
     assert record["finding"]["kind"] == "confirmed"
     assert record["finding"]["invariant"] == "success_bound"
@@ -157,7 +173,7 @@ def test_model_stage_failure_still_writes_report(tmp_path, monkeypatch):
 def test_spec_stage_failure_still_writes_report(tmp_path, monkeypatch):
     source = _write_source(tmp_path, BUGGY_SOURCE)
     runs_dir = tmp_path / "runs"
-    responses = [json.dumps(MODEL_JSON)] + ["garbage"] * 5
+    responses = [json.dumps(MODEL_JSON), VERIFY_ACCEPT] + ["garbage"] * 5
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
         exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
@@ -174,6 +190,7 @@ def test_no_violation_run(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(MODEL_JSON),
+        VERIFY_ACCEPT,
         json.dumps({"tla": PASSING_TLA, "cfg": CFG}),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -195,6 +212,7 @@ def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(MODEL_JSON),
+        VERIFY_ACCEPT,
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
@@ -235,6 +253,7 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
     source = _write_source(tmp_path, BUGGY_SOURCE)
     responses = [
         json.dumps(MODEL_JSON),
+        VERIFY_ACCEPT,
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
         json.dumps({"test_code": REPRO_TEST}),
     ]
@@ -254,28 +273,32 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
 # --- regression (fix 3): report names the violated invariant ----------------
 
 COUNTER_SOURCE = """\
+\"\"\"Counter module.
+
+REQUIREMENT: the counter value stays >= 0.
+REQUIREMENT: the counter value stays <= 2.
+\"\"\"
 MAX = 4
 
 
 def bump(state):
-    \"\"\"Advance the counter by one.\"\"\"
     return state + 1
 """
 
 TWO_INV_MODEL = {
     "states": [
         {"name": "counter", "description": "The counter value.",
-         "citations": [{"start_line": 5, "end_line": 6}]},
+         "citations": [{"start_line": 9, "end_line": 10}]},
     ],
     "events": [
         {"name": "bump", "description": "Advances the counter by one.",
-         "citations": [{"start_line": 5, "end_line": 6}]},
+         "citations": [{"start_line": 9, "end_line": 10}]},
     ],
     "invariants": [
         {"name": "non_negative", "description": "counter >= 0",
-         "citations": [{"start_line": 6, "end_line": 6}]},
+         "citations": [{"start_line": 3, "end_line": 3}]},
         {"name": "upper_bound", "description": "counter <= 2",
-         "citations": [{"start_line": 6, "end_line": 6}]},
+         "citations": [{"start_line": 4, "end_line": 4}]},
     ],
     "notes": "",
 }
@@ -318,6 +341,8 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
     runs_dir = tmp_path / "runs"
     responses = [
         json.dumps(TWO_INV_MODEL),
+        VERIFY_ACCEPT,  # non_negative
+        VERIFY_ACCEPT,  # upper_bound
         json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG}),
         json.dumps({"test_code": REPRO_TWO_INV}),
     ]
@@ -333,6 +358,120 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
     verdict = report.split("## Verdict")[1].split("## Model")[0]
     assert "upper_bound" in verdict
     assert "non_negative" not in verdict
+
+
+# --- regression (grounding): observation, never confirmed --------------------
+
+UNGROUND_SOURCE = """\
+\"\"\"Counter module.
+
+REQUIREMENT: the counter never exceeds 7.
+REQUIREMENT: the counter never goes below 0.
+\"\"\"
+MAX = 9
+
+
+def bump(state):
+    return state + 1
+"""
+
+# 'upper_seven' genuinely quotes the first requirement. 'invented' cites the
+# SECOND requirement line but claims a different property (<= 5 instead of
+# >= 0) — structurally fine, semantically wrong: the adversarial check must
+# reject it, and the pipeline must report it as an observation.
+MIXED_MODEL = {
+    "states": [
+        {"name": "counter", "description": "The counter value.",
+         "citations": [{"start_line": 9, "end_line": 10}]},
+    ],
+    "events": [
+        {"name": "bump", "description": "Advances the counter by one.",
+         "citations": [{"start_line": 9, "end_line": 10}]},
+    ],
+    "invariants": [
+        {"name": "upper_seven", "description": "the counter never exceeds 7",
+         "citations": [{"start_line": 3, "end_line": 3}]},
+        {"name": "invented", "description": "the counter never exceeds 5",
+         "citations": [{"start_line": 4, "end_line": 4}]},
+    ],
+    "notes": "",
+}
+
+MIXED_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Step == x' = IF x < 9 THEN x + 1 ELSE x
+Spec == Init /\\ [][Step]_x
+upper_seven == x <= 7
+invented == x <= 5
+====
+"""
+
+MIXED_CFG = "SPECIFICATION Spec\nINVARIANT upper_seven\nINVARIANT invented\n"
+
+REPRO_MIXED = (
+    "import unground_counter\n"
+    "\n"
+    "\n"
+    "def test_repro_upper_seven():\n"
+    "    x = 0\n"
+    "    for _ in range(9):\n"
+    "        x = unground_counter.bump(x)\n"
+    "    if not x <= 7:\n"
+    "        raise AssertionError(\n"
+    '            f"INVARIANT VIOLATED: upper_seven - the counter never exceeds 7, got {x}"\n'
+    "        )\n"
+)
+
+VERIFY_REJECT_INVENTED = json.dumps(
+    {"verdict": "reject",
+     "reason": "the cited line requires the counter to stay >= 0, not <= 5"}
+)
+
+
+def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
+    """Precision regression: an invariant whose quoted requirement does not
+    state its property (adversarial check rejects it) must be reported as an
+    OBSERVATION — never confirmed — even though TLC violated it and a
+    reproduction test would fail. The grounded violation is still confirmed."""
+    source = tmp_path / "unground_counter.py"
+    source.write_text(UNGROUND_SOURCE, encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(MIXED_MODEL),
+        VERIFY_ACCEPT,                 # upper_seven: quote states the property
+        VERIFY_REJECT_INVENTED,        # invented: quote does NOT state it
+        json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG}),
+        json.dumps({"test_code": REPRO_MIXED}),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = next(runs_dir.iterdir())
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    kinds = {f["invariant"]: f["kind"] for f in record["findings"]}
+    assert kinds == {"upper_seven": "confirmed", "invented": "observation"}
+    # headline = most severe finding
+    assert record["finding"]["kind"] == "confirmed"
+    # the ungrounded invariant got no reproduction test
+    assert (run_dir / "repro" / "upper_seven").is_dir()
+    assert not (run_dir / "repro" / "invented").exists()
+    # verification detail recorded
+    checks = json.loads((run_dir / "invariant_checks.json").read_text(encoding="utf-8"))
+    by_name = {c["name"]: c for c in checks}
+    assert by_name["upper_seven"]["grounded"] is True
+    assert by_name["invented"]["grounded"] is False
+    assert by_name["invented"]["verdict"] == "rejected"
+    # report: observation labelled, rejection reason shown, never CONFIRMED for it
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "OBSERVATION" in report
+    assert "invented" in report
+    assert "not grounded" in report
+    obs = report.split("### OBSERVATION")[1]
+    assert "never exceeds 5" in obs or ">= 0" in obs
 
 
 # --- regression (fix 4): LLM timeouts reported cleanly -----------------------

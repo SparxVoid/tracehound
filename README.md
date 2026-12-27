@@ -53,6 +53,16 @@ expected to hold). If the test fails for a different reason, passes, or the
 sequence cannot be reproduced, the finding is labeled **unconfirmed** — and
 the report says so. Nothing is ever softened to manufacture a confirmation.
 
+Grounding comes first: every invariant must quote an explicit requirement
+from the source — a docstring line or the module's requirements file — and a
+separate adversarial LLM check tries to *reject* the claim that the quote
+states the property. An invariant whose grounding is missing or rejected is
+reported as an **observation**: TLC violated it, but no verified requirement
+supports it — it is never labeled confirmed. Each invariant is model-checked
+in its own TLC run, so one violation cannot hide another, and requirements
+about completed operations are guarded so they are not checked in
+intermediate states between steps.
+
 ## Scope
 
 - **In scope (v1):** Python modules with explicit state — small to medium
@@ -143,6 +153,9 @@ These are engineering rules for the tool and for its development log:
 - Never weaken or delete a test or an invariant just to make a run pass.
 - A finding counts only if its reproduction test fails on the original code
   for the predicted reason; otherwise it is labeled *unconfirmed*.
+- An invariant is confirmed only when an explicit requirement (docstring or
+  requirements file) states it and an adversarial check cannot reject that;
+  otherwise it is reported as an *observation*, never confirmed.
 - Keep each LLM call small and focused; persist intermediates; read
   PROGRESS.md before continuing after a restart.
 - After 3 distinct failed attempts at one problem, record it and move on to

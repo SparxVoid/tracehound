@@ -1,9 +1,10 @@
 """Render runs/<id>/report.md from a RunRecord.
 
-The report is the human-facing verdict: what was modeled, what TLC found,
-whether the reproduction test confirmed the bug on the original code, and
-exactly how each claim was produced. It is always written, even when stages
-failed — a failed run gets a report that says so.
+The report is the human-facing verdict: what was modeled, whether each
+invariant is grounded in an explicit requirement, what TLC found per
+invariant, and whether a reproduction test confirmed a bug on the original
+code. It is always written, even when stages failed — a failed run gets a
+report that says so.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from .pipeline import RunRecord
 _VERDICT_LABEL = {
     "confirmed": "CONFIRMED",
     "unconfirmed": "UNCONFIRMED",
+    "observation": "OBSERVATION",
     "none": "NO VIOLATION FOUND",
     "error": "REPRODUCTION ERROR",
     "unknown": "UNKNOWN",
@@ -24,10 +26,22 @@ _VERDICT_LABEL = {
 def _fmt_citations(item) -> str:
     if not item.citations:
         return "(none)"
-    return ", ".join(
-        f"L{c.start_line}-L{c.end_line}" if c.start_line != c.end_line else f"L{c.start_line}"
-        for c in item.citations
-    )
+    def one(c) -> str:
+        prefix = "R" if c.file == "requirements" else "L"
+        return f"{prefix}{c.start_line}" if c.start_line == c.end_line else f"{prefix}{c.start_line}-{prefix}{c.end_line}"
+    return ", ".join(one(c) for c in item.citations)
+
+
+def _trace_table(trace: list[dict]) -> list[str]:
+    lines = [
+        "| state | step | variables |",
+        "|---|---|---|",
+    ]
+    for s in trace:
+        vars_text = ", ".join(f"`{k}` = {v}" for k, v in s["vars"].items()).replace("|", "\\|")
+        lines.append(f"| {s['number']} | {s['description']} | {vars_text} |")
+    lines.append("")
+    return lines
 
 
 def _model_section(record: RunRecord) -> str:
@@ -58,6 +72,32 @@ def _model_section(record: RunRecord) -> str:
     return "\n".join(lines)
 
 
+def _grounding_section(record: RunRecord) -> str:
+    """Which invariants are grounded in an explicit requirement.
+
+    An invariant without grounding can never be reported as a confirmed
+    bug — only as an observation.
+    """
+    lines = ["## Invariant grounding", ""]
+    checks = record.invariant_checks
+    if not checks:
+        lines.append("_not produced (model stage failed or no invariants)_")
+        lines.append("")
+        return "\n".join(lines)
+    lines.append("An invariant counts as a confirmed bug only when an explicit")
+    lines.append("requirement (docstring or requirements file) states it AND an")
+    lines.append("adversarial check could not reject that claim. Otherwise it is")
+    lines.append("reported as an observation.")
+    lines.append("")
+    lines.append("| invariant | grounded | verdict | reason |")
+    lines.append("|---|---|---|---|")
+    for c in checks:
+        reason = c.reason.replace("|", "\\|").replace("\n", " ")[:200]
+        lines.append(f"| {c.name} | {'yes' if c.grounded else 'no'} | {c.verdict} | {reason} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _spec_section(record: RunRecord) -> str:
     stage = record.stages.get("spec", {})
     artifacts = record.spec_artifacts
@@ -71,9 +111,19 @@ def _spec_section(record: RunRecord) -> str:
         lines.append("")
         return "\n".join(lines)
     lines.append(f"- generation attempts: {artifacts.attempts}")
-    lines.append(f"- TLC result: **{artifacts.tlc_status}**"
-                 + (f" (invariant `{artifacts.tlc_invariant}`)" if artifacts.tlc_invariant else ""))
-    lines.append("")
+    results = getattr(artifacts, "invariant_results", None) or []
+    if results:
+        lines.append("- TLC runs (one per invariant, so no violation can hide another):")
+        lines.append("")
+        lines.append("| invariant | TLC status |")
+        lines.append("|---|---|")
+        for r in results:
+            lines.append(f"| {r['name']} | {r['status']} |")
+        lines.append("")
+    else:
+        lines.append(f"- TLC result: **{artifacts.tlc_status}**"
+                     + (f" (invariant `{artifacts.tlc_invariant}`)" if artifacts.tlc_invariant else ""))
+        lines.append("")
     lines.append("```tla")
     lines.append(artifacts.tla.rstrip())
     lines.append("```")
@@ -87,48 +137,69 @@ def _spec_section(record: RunRecord) -> str:
     if artifacts.tlc_trace:
         lines.append("### Counterexample trace")
         lines.append("")
-        lines.append("| state | step | variables |")
-        lines.append("|---|---|---|")
-        for s in artifacts.tlc_trace:
-            vars_text = ", ".join(f"`{k}` = {v}" for k, v in s["vars"].items()).replace("|", "\\|")
-            lines.append(f"| {s['number']} | {s['description']} | {vars_text} |")
-        lines.append("")
+        lines.extend(_trace_table(artifacts.tlc_trace))
     return "\n".join(lines)
 
 
-def _repro_section(record: RunRecord) -> str:
-    stage = record.stages.get("repro", {})
-    result = record.repro_result
-    lines = ["## Reproduction test", ""]
-    if stage.get("status") == "skipped":
-        lines.append("_skipped — TLC found no violation, so there is nothing to reproduce._")
+def _findings_section(record: RunRecord) -> str:
+    findings = record.findings or ([record.finding] if record.finding else [])
+    lines = ["## Findings", ""]
+    if not findings:
+        lines.append("_none recorded_")
         lines.append("")
         return "\n".join(lines)
-    if result is None:
-        lines.append(f"_not produced (stage status: {stage.get('status', 'missing')})_")
-        for p in stage.get("problems", []):
-            lines.append(f"- {p}")
+    for f in findings:
+        kind = f.get("kind", "unknown")
+        label = _VERDICT_LABEL.get(kind, kind.upper())
+        inv = f.get("invariant")
+        heading = f"### {label}" + (f" — `{inv}`" if inv else "")
+        lines.append(heading)
         lines.append("")
-        return "\n".join(lines)
-    lines.append(f"- status: **{result.status}** (attempts: {result.attempts})")
-    lines.append(f"- pytest exit code: {result.pytest_exit}")
-    lines.append("")
-    lines.append("Confirmation rule: a finding counts only if the test fails on the")
-    lines.append("original code for the predicted reason — pytest exits non-zero AND a")
-    lines.append("failure line carries the invariant marker. Anything else is unconfirmed.")
-    lines.append("")
-    lines.append("```python")
-    lines.append(result.test_code.rstrip())
-    lines.append("```")
-    lines.append("")
-    if result.pytest_output:
-        tail = result.pytest_output.strip().splitlines()[-25:]
-        lines.append("pytest output (tail):")
-        lines.append("")
-        lines.append("```")
-        lines.extend(tail)
-        lines.append("```")
-        lines.append("")
+        if f.get("description"):
+            lines.append(f.get("description"))
+            lines.append("")
+        verification = f.get("verification")
+        if kind == "observation" and verification:
+            lines.append(f"- **not grounded** ({verification.get('verdict')}): "
+                         f"{verification.get('reason', '')}")
+            cited = (verification.get("cited_text") or "").strip()
+            if cited:
+                lines.append("- cited requirement text:")
+                lines.append("")
+                lines.append("  ```text")
+                for cl in cited.splitlines():
+                    lines.append(f"  {cl}")
+                lines.append("  ```")
+            lines.append("")
+            lines.append("  Reported as an **observation**, never as a confirmed bug:")
+            lines.append("  TLC violated the invariant, but no explicit requirement")
+            lines.append("  was verified to support it.")
+            lines.append("")
+        elif kind == "error":
+            lines.append(f"- detail: {f.get('detail', 'see stage status')}")
+            lines.append("")
+        repro = f.get("repro")
+        if repro:
+            lines.append(f"- reproduction: **{repro['status']}** "
+                         f"(attempts: {repro['attempts']}, pytest exit: {repro['pytest_exit']})")
+            for p in repro.get("problems", []):
+                lines.append(f"  - {p}")
+            lines.append("")
+            lines.append("```python")
+            lines.append(repro["test_code"].rstrip())
+            lines.append("```")
+            lines.append("")
+            if repro.get("pytest_tail"):
+                lines.append("pytest output (tail):")
+                lines.append("")
+                lines.append("```")
+                lines.extend(repro["pytest_tail"])
+                lines.append("```")
+                lines.append("")
+        if f.get("trace"):
+            lines.append(f"Counterexample trace for `{inv or 'the invariant'}`:")
+            lines.append("")
+            lines.extend(_trace_table(f["trace"]))
     return "\n".join(lines)
 
 
@@ -137,10 +208,13 @@ def _stages_section(record: RunRecord) -> str:
     for name in ("model", "spec", "repro"):
         stage = record.stages.get(name, {"status": "missing"})
         detail = stage.get("status", "")
+        if name == "model" and stage.get("verification"):
+            grounded = sum(1 for c in stage["verification"].values() if c.get("grounded"))
+            detail += f", grounded invariants: {grounded}/{len(stage['verification'])}"
         if name == "spec" and record.spec_artifacts is not None:
             detail += f", tlc: {record.spec_artifacts.tlc_status}, attempts: {record.spec_artifacts.attempts}"
-        if name == "repro" and record.repro_result is not None:
-            detail += f", verdict: {record.repro_result.status}"
+        if name == "repro" and stage.get("repro_statuses"):
+            detail += f", repro: {', '.join(stage['repro_statuses'])}"
         if stage.get("problems"):
             detail += ", problems: " + "; ".join(str(p)[:120] for p in stage["problems"][:3])
         lines.append(f"| {name} | {stage.get('status', 'missing')} | {detail} |")
@@ -166,16 +240,22 @@ def render_report(record: RunRecord) -> str:
         f"**{label}**",
         "",
     ]
+    inv = finding.get("invariant")
     if kind == "confirmed":
         sections.append(
-            f"The invariant `{finding.get('invariant')}` is violated on the original code: "
-            "the generated reproduction test fails for the predicted reason."
+            f"The invariant `{inv}` is violated on the original code: the generated "
+            "reproduction test fails for the predicted reason."
         )
     elif kind == "unconfirmed":
         sections.append(
-            f"The invariant `{finding.get('invariant')}` was **not** confirmed: the "
-            "reproduction test did not fail on the original code for the predicted reason "
-            "(see the reproduction section)."
+            f"The invariant `{inv}` was **not** confirmed: the reproduction test did "
+            "not fail on the original code for the predicted reason (see Findings)."
+        )
+    elif kind == "observation":
+        sections.append(
+            f"TLC violated the invariant `{inv}`, but it is **not grounded** in an "
+            "explicit requirement — reported as an observation, never as a confirmed "
+            "bug (see Findings)."
         )
     elif kind == "none":
         sections.append("TLC model-checked the spec and found no violation of the modeled invariants.")
@@ -184,18 +264,23 @@ def render_report(record: RunRecord) -> str:
             "The reproduction stage could not produce a conclusive test. "
             f"Detail: {finding.get('detail', finding.get('problems', 'see stage status'))}"
         )
+    n_findings = len(record.findings or [])
+    if n_findings > 1:
+        sections.append(f"({n_findings} findings in total — see Findings.)")
     if record.error:
         sections.append("")
         sections.append(f"Pipeline error: {record.error}")
     sections.append("")
     sections.append(_model_section(record))
+    sections.append(_grounding_section(record))
     sections.append(_spec_section(record))
-    sections.append(_repro_section(record))
+    sections.append(_findings_section(record))
     sections.append(_stages_section(record))
     sections.append(
         "---\n"
         "_Generated by tracehound. Model, spec and test code are LLM-produced; "
         "every TLC run and pytest run above was executed for real. "
-        "Invariants are never weakened to make a run pass._"
+        "Invariants are never weakened to make a run pass, and an invariant is "
+        "never reported as confirmed without a verified explicit requirement._"
     )
     return "\n".join(sections) + "\n"

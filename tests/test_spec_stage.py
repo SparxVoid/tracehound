@@ -223,3 +223,110 @@ def test_combined_invariant_rejected_with_feedback():
     feedback = srv.requests[1]["body"]["messages"][-1]["content"]
     assert "non_negative" in feedback
     assert "upper_bound" in feedback
+
+
+# --- regression (fix 3): one TLC run per invariant ---------------------------
+
+BOTH_MODEL = StateModel(
+    states=[ModelItem("state", "x", "Counter value.", [Citation(1, 1)])],
+    events=[ModelItem("event", "step", "Increments x up to 3.", [Citation(2, 3)])],
+    invariants=[
+        ModelItem("invariant", "le_one", "x <= 1", [Citation(4, 4)]),
+        ModelItem("invariant", "le_two", "x <= 2", [Citation(4, 4)]),
+    ],
+    notes="",
+)
+
+BOTH_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Step == x' = IF x < 3 THEN x + 1 ELSE x
+Spec == Init /\\ [][Step]_x
+le_one == x <= 1
+le_two == x <= 2
+====
+"""
+
+BOTH_CFG = "SPECIFICATION Spec\nINVARIANT le_one\nINVARIANT le_two\n"
+
+
+def test_both_violated_invariants_reported():
+    """Regression (fix 3): TLC runs once per invariant, so the second
+    violation is reported even though the first invariant already failed.
+    A single combined run would only ever surface the first one."""
+    with MockLLMServer(responses=[_reply(BOTH_TLA, BOTH_CFG)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), BOTH_MODEL, jar=JAR)
+    results = {r["name"]: r for r in artifacts.invariant_results}
+    assert set(results) == {"le_one", "le_two"}
+    assert results["le_one"]["status"] == "violation"
+    assert results["le_two"]["status"] == "violation"
+    # each violation carries its own counterexample trace
+    assert results["le_one"]["trace"]
+    assert results["le_two"]["trace"]
+    # compat fields point at the first violation
+    assert artifacts.tlc_invariant == "le_one"
+
+
+# --- regression (fix 4): completed-operation guard rule ----------------------
+
+
+def test_completed_operation_guard_rule_in_prompt():
+    """The spec prompt must forbid checking completed-operation
+    requirements in intermediate states between steps."""
+    with MockLLMServer(responses=[_reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "intermediate states" in system
+    assert "COMPLETED operations" in system
+
+
+TWO_STEP_MODEL = StateModel(
+    states=[ModelItem("state", "x", "Operation input.", [Citation(1, 1)])],
+    events=[
+        ModelItem("event", "begin", "Starts the operation.", [Citation(2, 2)]),
+        ModelItem("event", "end", "Completes the operation.", [Citation(3, 3)]),
+    ],
+    invariants=[
+        ModelItem("invariant", "y_gte_x", "after completion y >= x", [Citation(4, 4)]),
+    ],
+    notes="",
+)
+
+# An operation split into two actions: BeginOp sets x, EndOp copies it to y.
+# Between the two actions the system is in an intermediate state (x=5, y=0).
+UNGUARDED_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x, y, phase
+Init == /\\ x = 0
+        /\\ y = 0
+        /\\ phase = "idle"
+BeginOp == /\\ phase' = "working"
+           /\\ x' = 5
+           /\\ y' = y
+EndOp == /\\ phase' = "idle"
+         /\\ y' = x
+         /\\ x' = x
+Spec == Init /\\ [][BeginOp \\/ EndOp]_<<x, y, phase>>
+y_gte_x == y >= x
+====
+"""
+
+GUARDED_TLA = UNGUARDED_TLA.replace('y_gte_x == y >= x', 'y_gte_x == phase = "idle" => y >= x')
+
+GUARDED_CFG = "SPECIFICATION Spec\nINVARIANT y_gte_x\n"
+
+
+def test_two_step_guarded_spec_passes():
+    """Regression (fix 4, real TLC): with an operation split into two
+    actions, an unguarded postcondition is violated in an intermediate
+    state (a false positive about a completed operation). The guarded
+    invariant — checked only once the operation completed — passes."""
+    with MockLLMServer(responses=[_reply(UNGUARDED_TLA, GUARDED_CFG)]) as srv:
+        unguarded = build_spec(_client(srv.base_url), TWO_STEP_MODEL, jar=JAR)
+    assert unguarded.tlc_status == "violation"
+    with MockLLMServer(responses=[_reply(GUARDED_TLA, GUARDED_CFG)]) as srv:
+        guarded = build_spec(_client(srv.base_url), TWO_STEP_MODEL, jar=JAR)
+    assert guarded.tlc_status == "pass"

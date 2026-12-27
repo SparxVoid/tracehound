@@ -14,6 +14,11 @@ from tracehound.model import ModelValidationError, build_model
 from mock_llm import MockLLMServer
 
 SAMPLE = """\
+\"\"\"Sample sender module.
+
+REQUIREMENT: send() returns False once more than 3 delivery attempts
+have been made.
+\"\"\"
 import threading
 
 _lock = threading.Lock()
@@ -67,7 +72,11 @@ def _valid_model() -> dict:
             {
                 "name": "retry_bound",
                 "description": "send() returns False once _retries exceeds 3.",
-                "citations": [{"start_line": _line_of("if _retries > 3"), "end_line": _line_of("return False")}],
+                # Regression (grounding): invariants must cite an explicit
+                # requirement — the docstring REQUIREMENT line, not code.
+                "citations": [
+                    {"start_line": _line_of("REQUIREMENT"), "end_line": _line_of("have been made")}
+                ],
             },
         ],
         "notes": "",
@@ -88,8 +97,8 @@ def test_happy_path():
     assert body["temperature"] == 0.0
     system = body["messages"][0]["content"]
     user = body["messages"][1]["content"]
-    assert "L1: import threading" in user  # line numbering present
-    assert "L11:" in user and "return False" in user
+    assert f"L{_line_of('import threading')}: import threading" in user  # line numbering present
+    assert f"L{_line_of('if _retries > 3')}:" in user and "return False" in user
     assert system  # system prompt sent
 
 
@@ -158,3 +167,53 @@ def test_empty_source_rejected():
         with pytest.raises(ModelValidationError, match="empty"):
             build_model(_client(srv.base_url), "", "empty.py")
     assert len(srv.requests) == 3
+
+
+def test_invariant_citing_code_line_rejected():
+    """Regression (grounding): an invariant may not cite ordinary code —
+    the feedback must say an explicit requirement is needed."""
+    bad = _valid_model()
+    bad["invariants"][0]["citations"] = [
+        {"start_line": _line_of("if _retries > 3"), "end_line": _line_of("return False")}
+    ]
+    with MockLLMServer(responses=[json.dumps(bad), json.dumps(_valid_model())]) as srv:
+        model = build_model(_client(srv.base_url), SAMPLE, "sample.py")
+    assert model.invariants[0].name == "retry_bound"
+    second_user = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "explicit requirement" in second_user
+
+
+def test_requirements_file_citation_accepted():
+    """Invariant requirements may live in a requirements file (cited with
+    "file": "requirements"); its lines are numbered independently."""
+    req_text = (
+        "# Requirements\n"
+        "\n"
+        "send() returns False once more than 3 delivery attempts were made.\n"
+    )
+    good = _valid_model()
+    good["invariants"][0]["citations"] = [
+        {"start_line": 3, "end_line": 3, "file": "requirements"}
+    ]
+    with MockLLMServer(responses=[json.dumps(good)]) as srv:
+        model = build_model(
+            _client(srv.base_url), SAMPLE, "sample.py", requirements_text=req_text
+        )
+    assert model.invariants[0].citations[0].file == "requirements"
+    # the requirements file is surfaced to the model in the user message
+    user = srv.requests[0]["body"]["messages"][1]["content"]
+    assert "requirements file" in user
+    assert "R3:" in user
+
+
+def test_requirements_file_citation_out_of_range_rejected():
+    req_text = "# Requirements\n\nOnly one line here.\n"
+    bad = _valid_model()
+    bad["invariants"][0]["citations"] = [
+        {"start_line": 9, "end_line": 9, "file": "requirements"}
+    ]
+    with MockLLMServer(responses=[json.dumps(bad)] * 3) as srv:
+        with pytest.raises(ModelValidationError, match="out of range"):
+            build_model(
+                _client(srv.base_url), SAMPLE, "sample.py", requirements_text=req_text
+            )

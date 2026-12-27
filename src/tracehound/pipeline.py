@@ -11,6 +11,7 @@ names and stage outcomes).
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 import uuid
@@ -20,7 +21,13 @@ from typing import Any
 
 from .config import Config
 from .llm import LLMError, LLMClient
-from .model import ModelValidationError, StateModel, build_model
+from .model import (
+    ModelValidationError,
+    StateModel,
+    build_model,
+    find_requirements_file,
+    verify_invariants,
+)
 from .repro import ReproError, reproduce
 from .spec import SpecValidationError, build_spec
 
@@ -42,9 +49,11 @@ class RunRecord:
     finished_at: str = ""
     stages: dict[str, Any] = field(default_factory=dict)
     finding: dict[str, Any] = field(default_factory=dict)
+    findings: list[dict[str, Any]] = field(default_factory=list)
     model: StateModel | None = None
     spec_artifacts: Any = None
     repro_result: Any = None
+    invariant_checks: list[Any] = field(default_factory=list)
     error: str = ""
 
     def to_dict(self) -> dict:
@@ -55,6 +64,7 @@ class RunRecord:
             "finished_at": self.finished_at,
             "stages": self.stages,
             "finding": self.finding,
+            "findings": self.findings,
             "error": self.error,
         }
 
@@ -69,24 +79,30 @@ def _client_for(config: Config) -> LLMClient:
     return LLMClient(**kwargs)
 
 
-def _pick_repro_invariant(model: StateModel | None, tlc_invariant: str | None) -> tuple[str, str]:
-    """Choose the invariant name/description the reproduction test targets.
+def _invariant_info(model: StateModel | None, name: str) -> tuple[str, str]:
+    """Human-facing name/description for a TLA+ invariant operator name.
 
-    TLC reports the name of the violated invariant operator; match it
-    against the modeled invariants first so the report uses the human-facing
-    name and description. Fall back to the single modeled invariant, then
-    to the raw TLA+ name.
+    Matches the modeled invariant by raw or sanitized name so the report
+    uses the model's vocabulary, not the TLA+ operator's.
     """
     if model is not None:
-        if tlc_invariant:
-            for inv in model.invariants:
-                if inv.name == tlc_invariant:
-                    return inv.name, inv.description
-        if len(model.invariants) == 1:
-            inv = model.invariants[0]
-            return inv.name, inv.description
-    name = tlc_invariant or "Invariant"
+        sanitized = re.sub(r"\W", "_", name)
+        for inv in model.invariants:
+            if inv.name == name or re.sub(r"\W", "_", inv.name) == sanitized:
+                return inv.name, inv.description
     return name, f"TLA+ invariant {name} from the generated spec"
+
+
+_SUMMARY_ORDER = ("confirmed", "unconfirmed", "observation", "error", "none")
+
+
+def _summary_finding(findings: list[dict]) -> dict:
+    """Pick the headline finding: most severe kind first, stable order."""
+    for kind in _SUMMARY_ORDER:
+        for f in findings:
+            if f.get("kind") == kind:
+                return f
+    return findings[0] if findings else {"kind": "none"}
 
 
 def run_pipeline(
@@ -124,13 +140,37 @@ def run_pipeline(
     record.stages[STAGE_MODEL] = stage
     try:
         source_text = source_path.read_text(encoding="utf-8")
-        model = build_model(client, source_text, source_path.name)
+        req_path = find_requirements_file(source_path.parent)
+        requirements_text = req_path.read_text(encoding="utf-8") if req_path else None
+        requirements_name = req_path.name if req_path else "REQUIREMENTS"
+        model = build_model(
+            client,
+            source_text,
+            source_path.name,
+            requirements_text=requirements_text,
+            requirements_name=requirements_name,
+        )
         record.model = model
         (run_dir / "model.json").write_text(
             json.dumps(model.to_dict(), indent=2), encoding="utf-8"
         )
-        stage.update(status="ok", states=len(model.states), events=len(model.events),
-                     invariants=len(model.invariants))
+        # Grounding verification: an invariant may only be reported as a
+        # confirmed bug when an explicit requirement (docstring or the
+        # requirements file) supports it — checked structurally and by a
+        # separate adversarial LLM call. Failures here never raise: an
+        # unverifiable invariant simply stays ungrounded (observation).
+        checks = verify_invariants(client, model, source_text, requirements_text)
+        record.invariant_checks = checks
+        (run_dir / "invariant_checks.json").write_text(
+            json.dumps([c.to_dict() for c in checks], indent=2), encoding="utf-8"
+        )
+        stage.update(
+            status="ok",
+            states=len(model.states),
+            events=len(model.events),
+            invariants=len(model.invariants),
+            verification={c.name: c.to_dict() for c in checks},
+        )
     except (ModelValidationError, LLMError) as exc:
         stage.update(problems=getattr(exc, "problems", [str(exc)]))
         record.error = f"model stage failed: {exc}"
@@ -169,52 +209,100 @@ def run_pipeline(
         _finish(record)
         return record
 
-    # --- Stage 3: reproduce (only on a violation) --------------------------
+    # --- Stage 3: findings (one per violated invariant) ----------------------
+    # Each invariant was checked in its own TLC run, so every violation is
+    # reported on its own terms. A grounded violation gets a reproduction
+    # test (confirmed only when the test fails for the predicted reason);
+    # an ungrounded one is an observation, never a confirmed bug.
     stage = {"status": "skipped"}
     record.stages[STAGE_REPRO] = stage
-    if artifacts.tlc_status == "violation":
-        inv_name, inv_desc = _pick_repro_invariant(record.model, artifacts.tlc_invariant)
-        repro_dir = run_dir / "repro"
-        repro_dir.mkdir(exist_ok=True)
-        try:
-            result = reproduce(
-                client,
-                source_path,
-                [
-                    _TraceStateLike(s) for s in artifacts.tlc_trace
-                ],
-                inv_name,
-                inv_desc,
-                workdir=repro_dir,
-            )
-            record.repro_result = result
-            (repro_dir / "test_repro.py").write_text(result.test_code, encoding="utf-8")
-            (repro_dir / "repro.json").write_text(
-                json.dumps(result.to_dict(), indent=2), encoding="utf-8"
-            )
-            if result.pytest_output:
-                (repro_dir / "pytest_output.txt").write_text(result.pytest_output, encoding="utf-8")
-            stage.update(status="ok", repro_status=result.status, confirmed=result.confirmed,
-                         attempts=result.attempts, problems=result.problems)
-            record.finding = {
-                "kind": result.status,  # confirmed | unconfirmed | error
+    violations = [r for r in artifacts.invariant_results if r["status"] == "violation"]
+    checks_by_name: dict[str, Any] = {}
+    for check in record.invariant_checks:
+        checks_by_name[check.name] = check
+        checks_by_name.setdefault(re.sub(r"\W", "_", check.name), check)
+    findings: list[dict[str, Any]] = []
+    repro_statuses: list[str] = []
+    for v in violations:
+        inv_name, inv_desc = _invariant_info(record.model, v["name"] or "")
+        check = checks_by_name.get(v["name"] or "") or checks_by_name.get(v.get("invariant") or "")
+        if check is not None and check.grounded:
+            repro_dir = run_dir / "repro" / re.sub(r"\W", "_", inv_name)
+            repro_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                result = reproduce(
+                    client,
+                    source_path,
+                    [_TraceStateLike(s) for s in v["trace"]],
+                    inv_name,
+                    inv_desc,
+                    workdir=repro_dir,
+                )
+                if record.repro_result is None:
+                    record.repro_result = result
+                (repro_dir / "test_repro.py").write_text(result.test_code, encoding="utf-8")
+                (repro_dir / "repro.json").write_text(
+                    json.dumps(result.to_dict(), indent=2), encoding="utf-8"
+                )
+                if result.pytest_output:
+                    (repro_dir / "pytest_output.txt").write_text(
+                        result.pytest_output, encoding="utf-8"
+                    )
+                repro_statuses.append(result.status)
+                findings.append({
+                    "kind": result.status,  # confirmed | unconfirmed | error
+                    "invariant": inv_name,
+                    "description": inv_desc,
+                    "verification": check.to_dict(),
+                    "trace": v["trace"],
+                    "repro": {
+                        "status": result.status,
+                        "attempts": result.attempts,
+                        "pytest_exit": result.pytest_exit,
+                        "test_code": result.test_code,
+                        "pytest_tail": (result.pytest_output or "").strip().splitlines()[-25:],
+                        "problems": result.problems,
+                    },
+                })
+            except (ReproError, LLMError) as exc:
+                repro_statuses.append("error")
+                findings.append({
+                    "kind": "error",
+                    "invariant": inv_name,
+                    "description": inv_desc,
+                    "verification": check.to_dict(),
+                    "trace": v["trace"],
+                    "detail": str(exc),
+                })
+        else:
+            findings.append({
+                "kind": "observation",
                 "invariant": inv_name,
                 "description": inv_desc,
-            }
-        except (ReproError, LLMError) as exc:
-            stage.update(status="error", problems=getattr(exc, "problems", [str(exc)]))
-            record.finding = {
-                "kind": "error",
-                "invariant": inv_name,
-                "description": inv_desc,
-                "detail": str(exc),
-            }
-    else:
-        record.finding = {
+                "trace": v["trace"],
+                "verification": check.to_dict() if check is not None else {
+                    "name": inv_name,
+                    "grounded": False,
+                    "verdict": "unavailable",
+                    "reason": "invariant was not verified against an explicit requirement",
+                    "cited_text": "",
+                },
+            })
+    if not violations:
+        findings = [{
             "kind": "none",
             "invariant": None,
             "description": "TLC found no violation of the modeled invariants.",
-        }
+        }]
+    if repro_statuses:
+        stage.update(
+            status="ok" if "error" not in repro_statuses else "error",
+            repro_statuses=repro_statuses,
+            confirmed=any(f["kind"] == "confirmed" for f in findings),
+            observations=sum(1 for f in findings if f["kind"] == "observation"),
+        )
+    record.findings = findings
+    record.finding = _summary_finding(findings)
 
     _finish(record)
     return record

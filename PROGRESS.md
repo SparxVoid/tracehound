@@ -6,9 +6,11 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
-Current status (2026-12-27 10:20): milestones 1–7 implemented plus four
-post-review fixes (André, 2026-12-27 morning); 85/85 tests green; the demo
-runs end to end with real TLC + real pytest. The only open item is the
+Current status (2026-12-27 12:25): milestones 1–7 implemented, four
+post-review fixes (André, 2026-12-27 morning), and the precision fix
+(grounded invariants, observations, per-invariant TLC runs, completed-op
+guards — André, 2026-12-27 midday); 100/100 tests green; the demo runs end
+to end with real TLC + real pytest. The only open item is the
 **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
 (André's choice, asked 01:17), so the LLM stages are verified against the
 in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
@@ -425,6 +427,101 @@ ALL VERIFICATION CHECKS PASSED
 
 `examples/retry_ack/sample-report.md` regenerated from that real run
 (provenance noted in the file). 10 new regression tests (75 → 85).
+
+---
+
+## Precision fix (André, 2026-12-27 ~11:00–12:25) — verified, 100/100 tests
+
+Problem (André): invariants invented by the model were reported as confirmed
+bugs. Four requirements: (1) every invariant must quote an explicit
+requirement from the source (docstring or requirements file), verified to
+exist AND to actually state the property by a separate adversarial LLM call
+that tries to reject it; (2) invariants without such support are reported as
+**observation**, never confirmed; (3) TLC runs once per invariant so one
+violation cannot hide another — report each; (4) requirements about
+completed operations must not be checked in intermediate states between
+steps. Constraint: nothing read or used outside the repo.
+
+### Implementation
+
+- **Grounding (model stage, `model.py`):** citations gained a `file` field
+  (`source` | `requirements`); the model prompt now requires every invariant
+  to cite an explicit requirement (docstring line or requirements-file line)
+  and forbids citing ordinary code; `_validate` rejects invariant citations
+  outside docstring/requirements ranges (structural "quote exists" check);
+  `find_requirements_file` discovers `requirements*.txt/md` next to the
+  module. The requirements file is surfaced to the model with numbered lines.
+- **Adversarial verification (`verify_invariants` in `model.py`):** one small
+  LLM call per invariant, reject-first stance ("Try to reject the claim"),
+  temperature 0, carrying the invariant + the quoted text. `accept` grounds
+  the invariant; `reject` (with reason) or any structural/transport failure
+  leaves it ungrounded — verification problems can never confirm anything.
+  Results persisted as `runs/<id>/invariant_checks.json`.
+- **Observations (pipeline + report):** the pipeline splits findings per
+  violated invariant: grounded + repro-failed → `confirmed`; grounded +
+  repro passed/errored → `unconfirmed`; **not grounded → `observation`**
+  (never reproduced, never confirmed — no repro test is generated for it).
+  The report labels each finding (CONFIRMED / UNCONFIRMED / OBSERVATION),
+  shows the grounding table with verdicts + reasons, and per-invariant
+  repro sections. `pipeline.json` carries `findings` (list) with
+  verification detail.
+- **Per-invariant TLC runs (`spec.py`):** the spec stage runs TLC once per
+  model invariant (`-warm` per run); each run's status and counterexample
+  trace are kept (`SpecArtifacts.invariant_results`), and the pipeline
+  reports every violated invariant with its own trace. Compat fields
+  (`tlc_status`, `violated_invariants`, `trace`) point at the first
+  violation. The spec prompt states each invariant is checked in its own
+  run so it may only be violated on its own terms.
+- **Completed-operation guard (`spec.py` prompt):** requirements about
+  completed operations may not be checked in intermediate states — when an
+  operation is split into several actions, guard the property so it applies
+  only once the operation completed / the system is quiescent (e.g.
+  `phase = "idle" => property`).
+
+### Regression tests (15 new, 85 → 100, all green)
+
+- `tests/test_model_verification.py` (new, 8): adversarial accept/reject,
+  prompt carries invariant + quote + reject stance, code citation invalid
+  without any LLM call, failed/malformed verification → ungrounded
+  (never raises), requirements-file citation, docstring-range + file
+  discovery helpers, one call per invariant.
+- `tests/test_model_stage.py` (+3): invariant citing a code line rejected
+  with feedback; requirements-file citation accepted (surfaced as R-lines);
+  requirements citation out of range rejected. SAMPLE fixture now carries a
+  docstring REQUIREMENT (invariants cite it, not code).
+- `tests/test_spec_stage.py` (+3): two violated invariants → both reported
+  with own traces (fix 3); guard rule present in the prompt (fix 4); real
+  TLC two-step operation — unguarded postcondition falsely violated in the
+  intermediate state, guarded version passes (fix 4).
+- `tests/test_pipeline_cli.py` (+1): grounded violation confirmed while an
+  ungrounded one (quote exists but states a different property → adversarial
+  reject) is an observation with no repro test; `pipeline.json` findings,
+  `invariant_checks.json`, report labels asserted.
+- Existing fixtures updated to the grounding rules (docstring requirements,
+  per-invariant repro dirs, verify responses in mock scripts).
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+======================= 100 passed in 86.34s (01:26) ========================
+
+$ .venv/Scripts/python.exe <scratch>/gen_sample_run.py   # real CLI + mock LLM
+run dir: ...\\20261227-122218-8b7f4b
+  invariant_checks.json 248 bytes
+  repro\\acked_not_pending\\... (per-invariant repro dir)
+sample report written to C:\\dev\\tracehound\\examples\\retry_ack\\sample-report.md
+```
+
+The regenerated `examples/retry_ack/sample-report.md` shows the grounding
+table (`acked_not_pending | yes | accepted`), the per-invariant TLC table
+(`acked_not_pending | violation`) and the CONFIRMED finding with its
+reproduction detail. The observation path is exercised end to end by
+`test_observation_for_ungrounded_invariant` (real pipeline + real TLC,
+mock LLM): grounded violation confirmed, adversarially-rejected invariant
+reported as OBSERVATION with the rejection reason, no repro generated.
+
+README updated (grounding rules in "Finding status" + the rules list).
 
 ---
 

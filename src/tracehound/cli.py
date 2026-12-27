@@ -42,11 +42,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     report_path = record.run_dir / "report.md"
     report_path.write_text(render_report(record), encoding="utf-8")
 
-    finding = record.finding.get("kind", "unknown")
+    findings = record.findings or ([record.finding] if record.finding else [])
+    summary = ", ".join(
+        f"{f.get('kind')}:{f.get('invariant')}" if f.get("invariant") else str(f.get("kind", "unknown"))
+        for f in findings
+    )
     print(f"tracehound run {record.run_id}")
     print(f"  source: {record.source_path}")
     print(f"  stages: " + ", ".join(f"{k}={v.get('status')}" for k, v in record.stages.items()))
-    print(f"  finding: {finding}")
+    print(f"  finding: {summary or 'unknown'}")
     print(f"  report: {report_path}")
     if record.error:
         print(f"  error: {record.error}", file=sys.stderr)
