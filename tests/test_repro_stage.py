@@ -7,6 +7,7 @@ real (buggy / fixed) Python modules in tmp dirs.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -464,3 +465,50 @@ def test_report_lists_recorded_calls():
     report = render_report(record)
     assert "reset" in report
     assert "send ×5" in report
+
+
+# --- regression (review finding 2): minimal allowlisted child environment ----
+
+def test_child_env_drops_secrets(monkeypatch):
+    """The pytest child environment is built from an allowlist: TRACEHOUND_*
+    and other secret-shaped variables never reach the generated test."""
+    from tracehound.repro import _child_env
+
+    monkeypatch.setenv("TRACEHOUND_API_KEY", "sk-***")
+    monkeypatch.setenv("TRACEHOUND_BASE_URL", "http://secret.example")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_***")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-***")
+    env = _child_env()
+    assert not any(k.upper().startswith("TRACEHOUND") for k in env)
+    assert "GITHUB_TOKEN" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    assert env.get("PYTHONDONTWRITEBYTECODE") == "1"
+    # allowlisted essentials survive (whatever the host provides)
+    for essential in ("PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR", "HOME"):
+        if essential.upper() in {k.upper() for k in os.environ}:
+            assert any(k.upper() == essential for k in env), essential
+
+
+def test_pytest_child_does_not_inherit_secrets(tmp_path, monkeypatch):
+    """End-to-end: a generated test inspecting os.environ must not see
+    TRACEHOUND_* secrets from the parent process."""
+    monkeypatch.setenv("TRACEHOUND_API_KEY", "sk-***")
+    monkeypatch.setenv("TRACEHOUND_BASE_URL", "http://secret.example")
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    env_probe = (
+        "import os\n"
+        "\n"
+        "\n"
+        "def test_env():\n"
+        "    leaked = sorted(\n"
+        "        k for k in os.environ\n"
+        "        if k.upper().startswith('TRACEHOUND')\n"
+        "        or k.upper() in {'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY'}\n"
+        "    )\n"
+        "    if leaked:\n"
+        '        raise AssertionError("ENV LEAK: " + ", ".join(leaked))\n'
+    )
+    exit_code, output, _duration, _evidence = run_repro_test(
+        env_probe, source, workdir=tmp_path / "work", timeout=60
+    )
+    assert exit_code == 0, output

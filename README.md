@@ -117,6 +117,12 @@ contract.
 - **Isolated TLC workdir.** TLC drops artifacts (`states/`, `*_TTrace_*`)
   next to the spec; it therefore always runs with its cwd inside
   `runs/<id>/tlc/`, and those artifacts are cleaned up.
+- **Minimal child-process environment.** The generated pytest runs with an
+  allowlisted minimal environment: `TRACEHOUND_*` variables and every
+  non-allowlisted variable are stripped, so parent-process secrets never
+  reach the LLM-written test code. This is **not a sandbox** — the child
+  still has full filesystem and network access — so only trusted source
+  files should be analyzed.
 - **Determinism where possible.** TLC is invoked with a fixed seed option
   where supported; the model/spec/repro stages are LLM-based and inherently
   non-deterministic, which is why every intermediate artifact is persisted.

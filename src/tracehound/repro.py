@@ -53,6 +53,47 @@ MAX_REPRO_ATTEMPTS = 3
 DEFAULT_REPRO_TIMEOUT_S = 60.0
 MARKER_PREFIX = "INVARIANT VIOLATED:"
 
+# Environment variables passed through to the pytest child process (review
+# finding 2). The generated test is LLM-written code executing on the user's
+# machine; the child gets a minimal allowlisted environment so that secrets
+# in the parent environment (TRACEHOUND_API_KEY, cloud credentials, tokens)
+# are never inherited by it.
+#
+# This is NOT a sandbox: the child still has full access to the filesystem,
+# the network and the analyzed module. Only trusted source files should be
+# analyzed with tracehound.
+_CHILD_ENV_ALLOWLIST = frozenset({
+    # platform essentials the child interpreter/pytest may need
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "OS",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL", "PROCESSOR_REVISION",
+    # temp dirs
+    "TMP", "TEMP", "TMPDIR",
+    # home / locale / timezone
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "LANG", "LC_ALL", "TZ",
+    # python behavior knobs (not secrets)
+    "PYTHONIOENCODING", "PYTHONUTF8", "PYTHONHASHSEED", "PYTHONWARNINGS",
+})
+
+
+def _child_env() -> dict[str, str]:
+    """Build the minimal allowlisted environment for the pytest child.
+
+    Only variables whose (upper-cased) name is in ``_CHILD_ENV_ALLOWLIST``
+    are passed through; everything else — including every ``TRACEHOUND_*``
+    variable and any other secret-shaped variable — is dropped. A defensive
+    second pass strips ``TRACEHOUND*`` even if the allowlist is ever widened
+    carelessly. ``PYTHONDONTWRITEBYTECODE`` is set so that importing the
+    analyzed module cannot write bytecode caches next to the user's source.
+
+    Not a sandbox — see ``_CHILD_ENV_ALLOWLIST``.
+    """
+    env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV_ALLOWLIST}
+    env = {k: v for k, v in env.items() if not k.upper().startswith("TRACEHOUND")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
 
 class ReproError(Exception):
     """Raised when the reproduction stage cannot produce a runnable test."""
@@ -680,10 +721,9 @@ def run_repro_test(
     if stale_log.exists():
         stale_log.unlink()
     _write_conftest(workdir, _module_import_name(source_path))
-    env = dict(os.environ)
-    existing = env.get("PYTHONPATH")
+    env = _child_env()
     source_dir = str(source_path.parent)
-    env["PYTHONPATH"] = source_dir + (os.pathsep + existing if existing else "")
+    env["PYTHONPATH"] = source_dir
     start = time.monotonic()
     try:
         proc = subprocess.run(
