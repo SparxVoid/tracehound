@@ -646,3 +646,61 @@ def test_bool_classifier_decides_common_shapes_and_stays_honest():
     # falsifiability verdicts on real spec bodies
     assert invariant_falsifiability(VALID_TLA, "bounded") == "falsifiable"
     assert invariant_falsifiability(TAUTOLOGY_TLA, "bounded") == "tautology"
+
+
+# --- regression (review finding 8): nested tuple writes ----------------------
+
+NESTED_TUPLE_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLES a, b
+Init == /\\ a = 0
+        /\\ b = 0
+Act == <<a, <<a, b>>>>' = <<1, <<1, 2>>>>
+Next == Act
+Spec == Init /\\ [][Act]_<<a, b>>
+bounded == a + b <= 10
+====
+"""
+
+
+def test_written_variables_sees_nested_tuple_writes():
+    """Regression (review finding 8): a variable written inside a NESTED
+    primed tuple counts as written — the old regex could not cross the
+    inner '>>', so a valid spec was fed back as vacuous."""
+    from tracehound.spec import _written_variables
+
+    assert _written_variables(NESTED_TUPLE_TLA) == {"a", "b"}
+    # a flat primed tuple still counts
+    flat = NESTED_TUPLE_TLA.replace(
+        "<<a, <<a, b>>>>' = <<1, <<1, 2>>>>", "<<a, b>>' = <<1, 2>>"
+    )
+    assert _written_variables(flat) == {"a", "b"}
+    # UNCHANGED does not count
+    unchanged = NESTED_TUPLE_TLA.replace(
+        "<<a, <<a, b>>>>' = <<1, <<1, 2>>>>", "UNCHANGED <<a, b>>"
+    )
+    assert _written_variables(unchanged) == set()
+
+
+def test_nested_tuple_write_not_flagged_vacuous():
+    """Regression (review finding 8): the vacuity gate accepts a pass whose
+    only writes go through a NESTED primed tuple — the old write-scan could
+    not cross the inner '>>' and flagged both variables as never written.
+    (This TLC version rejects tuple-primed LHS assignment outright —
+    verified against the vendored jar — so the gate is exercised with a
+    recorded-shape TLC result; the write-scan is the component under test.)
+    """
+    from tracehound.spec import _vacuity_problems
+    from tracehound.tlc import TlcResult
+
+    result = TlcResult(
+        status="pass",
+        exit_code=0,
+        invariant=None,
+        trace=[],
+        errors=[],
+        output="",
+        coverage={"actions": {"Act": (1, 1)}, "variables": {"a": 2, "b": 2}},
+    )
+    assert _vacuity_problems(result, NESTED_TUPLE_TLA) == []

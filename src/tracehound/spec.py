@@ -798,14 +798,45 @@ def _declared_variables(tla: str) -> set[str]:
 
 def _written_variables(tla: str) -> set[str]:
     """Variables assigned a next-state value (``v' =`` / ``v' \\in``, or a
-    tuple prime ``<<..., v, ...>>' =``). UNCHANGED and Init do not count."""
+    variable inside a primed tuple ``<<..., v, ...>>' = ...`` at any nesting
+    depth). UNCHANGED and Init do not count.
+
+    Review finding 8: the old tuple regex (``<<[^>]*>>\\s*'``) could not
+    cross an inner ``>>``, so writes through NESTED primed tuples were
+    invisible to the vacuity check. The tuple scan below walks back from
+    every ``>>'`` (or ``>>' \\in``) to the matching ``<<`` with a
+    balanced-token walk and counts every declared variable inside it.
+    """
+    declared = _declared_variables(tla)
     written: set[str] = set()
-    for v in _declared_variables(tla):
+    for v in declared:
         esc = re.escape(v)
         if re.search(rf"\b{esc}'\s*(?:=|\\in)", tla):
             written.add(v)
-        elif re.search(rf"<<[^>]*\b{esc}\b[^>]*>>\s*'\s*(?:=|\\in)", tla):
-            written.add(v)
+    for m in re.finditer(r">>'\s*(?:=|\\in)", tla):
+        end = m.start()  # index of the closing ">>" of the primed tuple
+        depth = 0
+        i = end
+        start = None
+        while i >= 2:
+            token = tla[i - 2:i]
+            if token == ">>":
+                depth += 1
+                i -= 2
+            elif token == "<<":
+                if depth == 0:
+                    start = i - 2  # the opening "<<" starts at i-2
+                    break
+                depth -= 1
+                i -= 2
+            else:
+                i -= 1
+        if start is None:
+            continue  # unbalanced: nothing to count
+        content = tla[start + 2:end]
+        for v in declared:
+            if re.search(rf"\b{re.escape(v)}\b", content):
+                written.add(v)
     return written
 
 
