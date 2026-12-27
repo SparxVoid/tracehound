@@ -877,7 +877,7 @@ eval/set1; the regression fixtures are self-contained tmp-dir modules.
 
 ---
 
-## Spec pitfalls: constant fidelity + braced-range quantification — fix/spec-pitfalls, 2026-12-27 22:33 (Europe/Oslo) — verified, 148/148 tests
+## Spec pitfalls: constant fidelity + braced-range quantification — fix/spec-pitfalls, 2026-12-27 23:33 (Europe/Oslo) — verified, 148/148 tests
 
 Two generated-spec shapes that silently diverge from the analyzed source are
 now rejected at spec validation and fed back like every other structural
