@@ -1,0 +1,24 @@
+# Virtual environment
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Generated run artifacts (reports live in PROGRESS.md as evidence)
+runs/
+
+# TLC runtime artifacts
+states/
+*_TTrace_*
+*.toolbox/
+
+# Preflight smoke scratch (fixtures *.tla / *.cfg are kept)
+tools/smoke/*
+!tools/smoke/*.tla
+!tools/smoke/*.cfg
+
+# Local env files — never commit secrets
+.env
+.env.*
