@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Bug finder for concurrent and stateful code: model -> TLA+ -> TLC -> reproduction test -> report"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+# pytest is a runtime dependency, not just a dev tool: the reproduction
+# stage executes the generated test with it (review finding 3).
+dependencies = ["pytest>=7.0"]
 
 [project.scripts]
 tracehound = "tracehound.cli:main"

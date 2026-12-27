@@ -256,6 +256,39 @@ def test_cli_missing_file(tmp_path, monkeypatch):
     assert exit_code == 2
 
 
+# --- regression (review finding 3): pytest dependency + startup check -------
+
+def test_pytest_declared_as_dependency():
+    """Regression (review finding 3): pytest is a declared dependency — the
+    reproduction stage executes the generated test with it at runtime."""
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with pyproject.open("rb") as fh:
+        data = tomllib.load(fh)
+    deps = [d.strip() for d in data["project"].get("dependencies", [])]
+    names = {
+        d.split(">=")[0].split("<=")[0].split("[")[0].strip() for d in deps
+    }
+    assert "pytest" in names
+
+
+def test_cli_reports_missing_pytest(tmp_path, monkeypatch, capsys):
+    """Startup check: without pytest the CLI fails fast with a clear message
+    instead of running the pipeline toward a bogus verdict."""
+    import tracehound.cli as cli_mod
+
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[]) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        monkeypatch.setattr(cli_mod, "pytest_available", lambda: False, raising=False)
+        exit_code = main(["run", str(source), "--runs-dir", str(tmp_path / "runs")])
+        assert srv.requests == []
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert "pytest is required but not importable" in captured.err
+
+
 # --- regression (fix 1): relative runs dir ----------------------------------
 
 

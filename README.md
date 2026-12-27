@@ -103,9 +103,11 @@ contract.
 
 ## Design decisions
 
-- **Few dependencies.** Runtime uses only the Python standard library
-  (HTTP via `urllib`, no vendor SDK); `pytest` is used only as a test
-  runner. TLC is invoked as a subprocess (`java -cp tla2tools.jar
+- **Few dependencies.** Runtime uses the Python standard library (HTTP via
+  `urllib`, no vendor SDK) plus `pytest` — the reproduction stage executes
+  the generated test with it, so it is a declared dependency and is checked
+  at startup (a run where the test never executed is an *error*, never
+  *unconfirmed*). TLC is invoked as a subprocess (`java -cp tla2tools.jar
   tlc2.TLC ...`); the jar is vendored under `tools/` with a pinned sha256
   and a fetch script.
 - **TLC output is the contract.** The parser keys on TLC's stable output
@@ -155,7 +157,8 @@ relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300),
   mentions Java 21 — see PREFLIGHT.md for the documented deviation)
 - `tools/tla2tools.jar` — vendored, tlaplus v1.8.0,
   sha256 `cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d`
-- `pytest` (dev/test runner)
+- `pytest` ≥ 7 (declared dependency; the reproduction stage runs the
+  generated test with it and checks it at startup)
 
 ## Usage
 

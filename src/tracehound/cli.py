@@ -9,6 +9,7 @@ from pathlib import Path
 from .config import Config, ConfigError
 from .pipeline import run_pipeline
 from .report import render_report
+from .repro import pytest_available
 
 EXIT_OK = 0
 EXIT_PIPELINE_FAILED = 1
@@ -28,6 +29,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"tracehound: configuration error: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    if not pytest_available():
+        # Review finding 3: the reproduction stage executes the generated
+        # test with pytest; without it every repro run would be a bogus
+        # verdict. Fail fast instead.
+        print(
+            "tracehound: pytest is required but not importable — the "
+            "reproduction stage cannot run. Install pytest (it is a declared "
+            "dependency of tracehound).",
+            file=sys.stderr,
+        )
+        return EXIT_PIPELINE_FAILED
 
     java = args.java or config.java
     jar = args.jar or (config.jar if config.jar else None)

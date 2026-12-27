@@ -37,8 +37,10 @@ predicted reason" — not a proof about untested behaviour.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -93,6 +95,40 @@ def _child_env() -> dict[str, str]:
     env = {k: v for k, v in env.items() if not k.upper().startswith("TRACEHOUND")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def pytest_available() -> bool:
+    """True when pytest is importable by the interpreter running tracehound.
+
+    The repro stage executes the generated test with ``python -m pytest``
+    under the same interpreter, so this mirrors what the child can do. A run
+    where the test never executed is an error, never 'unconfirmed' (review
+    finding 3), so both the CLI and the repro stage check this up front.
+    """
+    try:
+        return importlib.util.find_spec("pytest") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+_PYTEST_MISSING_RE = re.compile(r"No module named ['\"]?pytest")
+
+
+def _pytest_failed_to_start(output: str) -> bool:
+    """True when pytest exited without running a test session.
+
+    Review finding 3: a pytest startup failure (e.g. pytest not installed:
+    "No module named pytest") produces no test session output. Classifying
+    that as 'unconfirmed' would be a false verdict — the run produced no
+    verdict at all, which is an error. A real pytest session always prints
+    test-id lines (``::``) or ``=====`` summary separators; their absence
+    (or empty output) on a failing exit means the session never started.
+    """
+    if _PYTEST_MISSING_RE.search(output):
+        return True
+    if not output.strip():
+        return True
+    return ("::" not in output) and ("=====" not in output)
 
 
 class ReproError(Exception):
@@ -433,6 +469,12 @@ def _classify_repro(
     """
     if pytest_exit == 0:
         return "unconfirmed", False, []
+    if pytest_exit == 1 and _pytest_failed_to_start(output):
+        return "error", False, [
+            "pytest exited 1 without running a test session (startup "
+            "failure, e.g. pytest not installed); a run where the test "
+            "never executed is an error, never 'unconfirmed'"
+        ]
     if pytest_exit == 1:
         if _marker_in_failure_lines(output, invariant_name):
             ev = evidence or {}
@@ -772,6 +814,19 @@ def reproduce(
     and apply the confirmation rule."""
     marker = f"{MARKER_PREFIX} {invariant_name}"
     start = time.monotonic()
+    if not pytest_available():
+        return ReproResult(
+            test_code="",
+            marker=marker,
+            status="error",
+            attempts=0,
+            problems=[
+                "pytest is not installed/importable in this environment; the "
+                "reproduction test could not run. A run where the test never "
+                "executed is an error, never 'unconfirmed'."
+            ],
+            duration_s=time.monotonic() - start,
+        )
     try:
         test_code, attempts_used = build_repro_test(
             client,

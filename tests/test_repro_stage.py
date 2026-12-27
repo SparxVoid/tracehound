@@ -512,3 +512,54 @@ def test_pytest_child_does_not_inherit_secrets(tmp_path, monkeypatch):
         env_probe, source, workdir=tmp_path / "work", timeout=60
     )
     assert exit_code == 0, output
+
+
+# --- regression (review finding 3): pytest startup failure is an error ------
+
+def test_pytest_startup_failure_is_error_not_unconfirmed():
+    """Regression (review finding 3): 'No module named pytest' — or any exit
+    1 without a test session — is a tool error. A run where the test never
+    executed is never 'unconfirmed'."""
+    missing = (
+        "Traceback (most recent call last):\n"
+        "  File \"<frozen runpy>\", line 198, in _run_module_as_main\n"
+        "ModuleNotFoundError: No module named 'pytest'\n"
+    )
+    status, confirmed, problems = _classify_repro(1, missing, "inv_a")
+    assert status == "error"
+    assert not confirmed
+    assert problems
+    # empty output on exit 1: no session ran either
+    status, confirmed, problems = _classify_repro(1, "", "inv_a")
+    assert status == "error" and not confirmed
+    # a real session that failed for another reason stays unconfirmed
+    real_failure = (
+        "=========================== test session ============================\n"
+        "test_repro.py::test_repro FAILED\n"
+        "E   AttributeError: module 'retry_counter' has no attribute 'x'\n"
+        "============================ 1 failed in 0.05s =============================\n"
+    )
+    assert _classify_repro(1, real_failure, "inv_a") == ("unconfirmed", False, [])
+
+
+def test_repro_errors_when_pytest_missing(tmp_path, monkeypatch):
+    """The repro stage fails fast with an error verdict when pytest is not
+    importable — no LLM calls are wasted, and the status is never
+    'unconfirmed'."""
+    import tracehound.repro as repro_mod
+
+    monkeypatch.setattr(repro_mod, "pytest_available", lambda: False, raising=False)
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[_reply(GOOD_TEST)]) as srv:
+        result = reproduce(
+            _client(srv.base_url),
+            source,
+            TRACE,
+            INVARIANT_NAME,
+            INVARIANT_DESC,
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "error"
+    assert not result.confirmed
+    assert any("pytest is not installed" in p for p in result.problems)
+    assert srv.requests == []
