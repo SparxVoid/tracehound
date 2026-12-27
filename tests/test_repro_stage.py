@@ -514,6 +514,93 @@ def test_pytest_child_does_not_inherit_secrets(tmp_path, monkeypatch):
     assert exit_code == 0, output
 
 
+# --- regression (review finding 6): safe import names ------------------------
+
+TYPES_MODULE_SOURCE = """\
+MAX_SENDS = 3
+_sends = 0
+
+
+def send():
+    global _sends
+    _sends += 1
+    return _sends <= MAX_SENDS + 1
+"""
+
+
+def _drives_module(alias: str) -> str:
+    """A valid repro test driving ``alias.send()`` five times and raising the
+    marker conditionally when more than 3 sends succeed."""
+    return (
+        f"import {alias}\n"
+        "\n"
+        "\n"
+        "def test_repro_success_bound():\n"
+        f"    successes = sum(1 for _ in range(5) if {alias}.send())\n"
+        "    if not successes <= 3:\n"
+        '        raise AssertionError("INVARIANT VIOLATED: success_bound - too many sends, got " + str(successes))\n'
+    )
+
+
+def test_module_import_name_is_safe():
+    """Regression (review finding 6): the import name must be a valid
+    identifier and must never shadow the stdlib, a keyword or a name the
+    harness itself owns in the workdir."""
+    from tracehound.repro import _module_import_name
+
+    assert _module_import_name(Path("retry_counter.py")) == "retry_counter"
+    for unsafe in ("types", "json", "signal", "code", "typing", "class",
+                   "conftest", "test_repro", "my-module", "1mod"):
+        name = _module_import_name(Path(f"{unsafe}.py"))
+        assert name.startswith("tracehound_target_"), f"{unsafe} -> {name}"
+        assert name.isidentifier(), name
+
+
+def test_stdlib_named_module_is_analyzable(tmp_path):
+    """Regression (review finding 6, the review's exact case): a module
+    named types.py must not be imported as 'types' — the source directory
+    used to be prepended to the child's PYTHONPATH, shadowing the stdlib
+    for the whole pytest process (pytest died during bootstrap). The
+    harness now loads the original file under a safe alias; the source is
+    never copied or modified."""
+    source_dir = tmp_path / "src"
+    source_dir.mkdir()
+    source = source_dir / "types.py"
+    source.write_text(TYPES_MODULE_SOURCE, encoding="utf-8")
+    exit_code, output, _duration, evidence = run_repro_test(
+        _drives_module("tracehound_target_types"),
+        source,
+        workdir=tmp_path / "work",
+        timeout=60,
+    )
+    assert exit_code == 1, output
+    assert "INVARIANT VIOLATED: success_bound" in output
+    assert evidence["calls"], "the harness must record calls to the aliased module"
+    assert not evidence["tampering"]
+    assert source.read_text(encoding="utf-8") == TYPES_MODULE_SOURCE
+
+
+def test_non_identifier_stem_is_analyzable(tmp_path):
+    """Regression (review finding 6): 'my-module.py' has no valid import
+    name — demanding 'import my-module' is impossible in compilable
+    Python, so every violation ended in a guaranteed error. The harness
+    provides a stable alias and loads the original file under it."""
+    source_dir = tmp_path / "src"
+    source_dir.mkdir()
+    source = source_dir / "my-module.py"
+    source.write_text(TYPES_MODULE_SOURCE, encoding="utf-8")
+    exit_code, output, _duration, evidence = run_repro_test(
+        _drives_module("tracehound_target_my_module"),
+        source,
+        workdir=tmp_path / "work",
+        timeout=60,
+    )
+    assert exit_code == 1, output
+    assert "INVARIANT VIOLATED: success_bound" in output
+    assert evidence["calls"], "the harness must record calls to the aliased module"
+    assert not evidence["tampering"]
+
+
 # --- regression (review finding 3): pytest startup failure is an error ------
 
 def test_pytest_startup_failure_is_error_not_unconfirmed():

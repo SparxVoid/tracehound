@@ -6,8 +6,10 @@ a distinctive assertion for the violated invariant:
 
     raise AssertionError(f"INVARIANT VIOLATED: <name> - <description>")
 
-The test is executed against the *original* source (its directory is put on
-PYTHONPATH; nothing is copied or modified). Confirmation rule (from the
+The test is executed against the *original* source: the harness conftest
+loads the original file under a safe import name (nothing is copied or
+modified, and the source directory never shadows the stdlib — review
+finding 6). Confirmation rule (from the
 task): a finding counts as **confirmed** only if the test FAILS on the
 original code for the *predicted reason* — i.e. pytest exits non-zero AND
 the failure line (`E ...`) carries the invariant marker. A passing test, or
@@ -39,6 +41,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import keyword
 import os
 import re
 import subprocess
@@ -120,15 +123,20 @@ def _pytest_failed_to_start(output: str) -> bool:
     Review finding 3: a pytest startup failure (e.g. pytest not installed:
     "No module named pytest") produces no test session output. Classifying
     that as 'unconfirmed' would be a false verdict — the run produced no
-    verdict at all, which is an error. A real pytest session always prints
-    test-id lines (``::``) or ``=====`` summary separators; their absence
-    (or empty output) on a failing exit means the session never started.
+    verdict at all, which is an error. A real pytest session always renders
+    test-id lines (``::``), section separators (``=====``) or traceback
+    lines (``E ...`` — pytest's own failure rendering); the absence of all
+    of them on a failing exit means the session never started.
     """
     if _PYTEST_MISSING_RE.search(output):
         return True
     if not output.strip():
         return True
-    return ("::" not in output) and ("=====" not in output)
+    has_session_marker = ("::" in output) or ("=====" in output) or any(
+        line.startswith("E") and line[1:2].isspace()
+        for line in output.splitlines()
+    )
+    return not has_session_marker
 
 
 class ReproError(Exception):
@@ -522,13 +530,14 @@ called the module's functions, and the module must not have been replaced,
 patched or assigned to by the test.
 """
 import functools
-import importlib
+import importlib.util
 import json
 import sys
 import types as _types
 from pathlib import Path
 
 _IMPORT_NAME = __IMPORT_NAME__
+_SOURCE_PATH = __SOURCE_PATH__
 _LOG_PATH = Path(__file__).resolve().parent / "module_calls.json"
 
 _state = {
@@ -559,9 +568,25 @@ def _make_wrapper(fn, label):
 
 
 def _load_and_wrap():
+    # The source directory is APPENDED (never prepended) to sys.path so the
+    # analyzed module's siblings stay importable without shadowing the
+    # stdlib or site-packages (review finding 6).
+    source_dir = str(Path(_SOURCE_PATH).resolve().parent)
+    if source_dir not in sys.path:
+        sys.path.append(source_dir)
     try:
-        mod = importlib.import_module(_IMPORT_NAME)
+        # Load the ORIGINAL file under the harness-provided import name
+        # (a safe alias when the file stem would shadow the stdlib, is not
+        # a valid identifier, or collides with a harness-owned workdir
+        # name — review finding 6). Nothing is copied or modified.
+        spec = importlib.util.spec_from_file_location(_IMPORT_NAME, _SOURCE_PATH)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {_SOURCE_PATH}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_IMPORT_NAME] = mod
+        spec.loader.exec_module(mod)
     except BaseException as exc:  # never take pytest down with the recorder
+        sys.modules.pop(_IMPORT_NAME, None)
         _state["import_error"] = type(exc).__name__ + ": " + str(exc)
         return
     _state["module"] = mod
@@ -640,14 +665,42 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
+# Names the harness itself owns in the repro workdir — a target module with
+# one of these stems must not be registered under it.
+_HARNESS_RESERVED_NAMES = frozenset({"conftest", "test_repro"})
+
+
 def _module_import_name(source_path: Path) -> str:
-    """The module name the generated test must import the target by."""
-    return source_path.stem
+    """The module name the generated test must import the target by.
+
+    The file stem is used when it is a safe import name: a valid
+    identifier, not a keyword, not a stdlib module name (review finding 6:
+    a module named types.py must not shadow the stdlib for the whole
+    pytest process) and not a name the harness itself owns in the workdir.
+    Otherwise a stable alias (``tracehound_target_<sanitized stem>``) is
+    used: the harness conftest loads the ORIGINAL file under that name, so
+    the source is never copied, modified or shadowed.
+
+    Limitation: a stem colliding with an installed third-party package name
+    is not detected here (rare; the alias mechanism would still load the
+    original file under the colliding name).
+    """
+    stem = source_path.stem
+    if (
+        stem.isidentifier()
+        and not keyword.iskeyword(stem)
+        and stem not in sys.stdlib_module_names
+        and stem not in _HARNESS_RESERVED_NAMES
+    ):
+        return stem
+    return "tracehound_target_" + re.sub(r"\W", "_", stem)
 
 
-def _write_conftest(workdir: Path, import_name: str) -> None:
+def _write_conftest(workdir: Path, import_name: str, source_path: Path) -> None:
     (workdir / "conftest.py").write_text(
-        _CONFTEST_TEMPLATE.replace("__IMPORT_NAME__", repr(import_name)),
+        _CONFTEST_TEMPLATE.replace("__IMPORT_NAME__", repr(import_name)).replace(
+            "__SOURCE_PATH__", repr(str(source_path))
+        ),
         encoding="utf-8",
     )
 
@@ -753,6 +806,9 @@ def run_repro_test(
     A generated conftest.py (the harness call recorder, review finding 1)
     is installed in the workdir before the run; a stale module_calls.json
     from an earlier run is removed so evidence can never be inherited.
+    The conftest loads the ORIGINAL source file under the harness-provided
+    import name (review finding 6) — no PYTHONPATH is set, so the analyzed
+    module can never shadow the stdlib or site-packages for the child.
     """
     workdir = Path(workdir).resolve()
     source_path = Path(source_path).resolve()
@@ -762,10 +818,8 @@ def run_repro_test(
     stale_log = workdir / "module_calls.json"
     if stale_log.exists():
         stale_log.unlink()
-    _write_conftest(workdir, _module_import_name(source_path))
+    _write_conftest(workdir, _module_import_name(source_path), source_path)
     env = _child_env()
-    source_dir = str(source_path.parent)
-    env["PYTHONPATH"] = source_dir
     start = time.monotonic()
     try:
         proc = subprocess.run(
