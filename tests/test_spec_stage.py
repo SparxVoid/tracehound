@@ -704,3 +704,104 @@ def test_nested_tuple_write_not_flagged_vacuous():
         coverage={"actions": {"Act": (1, 1)}, "variables": {"a": 2, "b": 2}},
     )
     assert _vacuity_problems(result, NESTED_TUPLE_TLA) == []
+
+
+# --- regression (spec pitfalls): constant fidelity + braced-range quantifiers
+
+
+CONST_SOURCE = """\
+MAX_RETRIES = 3
+OFFSET = "3"
+"""
+
+CONST_MISMATCH_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+MAX_RETRIES == 5
+Init == retries = 0
+Send == retries' = IF retries < MAX_RETRIES THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == retries <= MAX_RETRIES
+====
+"""
+
+CONST_FIXED_TLA = CONST_MISMATCH_TLA.replace("MAX_RETRIES == 5", "MAX_RETRIES == 3")
+
+
+def test_spec_constant_matching_source_name_must_match_value():
+    """Regression (spec pitfalls): an integer constant in the spec that
+    shares a name with a module-level constant in the analyzed source must
+    carry the source's value — the spec models THAT source. A mismatch is
+    rejected with feedback naming both values (TLC never runs); the
+    corrected spec passes. A bound under a DIFFERENT name stays free."""
+    with MockLLMServer(
+        responses=[_reply(CONST_MISMATCH_TLA), _reply(CONST_FIXED_TLA)]
+    ) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, source_text=CONST_SOURCE
+        )
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "MAX_RETRIES == 5" in feedback
+    assert "MAX_RETRIES = 3" in feedback
+    assert "(no TLC output)" in feedback  # structural problem: TLC never ran
+
+    # the source value itself is accepted on the first attempt
+    with MockLLMServer(responses=[_reply(CONST_FIXED_TLA)]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, source_text=CONST_SOURCE
+        )
+    assert artifacts.attempts == 1
+    assert artifacts.tlc_status == "pass"
+
+    # a differently named bound is free, even with a different value
+    free_tla = CONST_MISMATCH_TLA.replace("MAX_RETRIES", "BOUND")
+    with MockLLMServer(responses=[_reply(free_tla)]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, source_text=CONST_SOURCE
+        )
+    assert artifacts.attempts == 1
+    assert artifacts.tlc_status == "pass"
+
+
+BRACED_RANGE_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == \\A m \\in {0 .. retries} : m >= 0
+====
+"""
+
+BRACED_RANGE_FIXED_TLA = BRACED_RANGE_TLA.replace(
+    "\\in {0 .. retries}", "\\in 0 .. retries"
+)
+
+
+def test_quantification_over_braced_range_rejected():
+    """Regression (spec pitfalls): '{a .. b}' is a set CONTAINING a set —
+    'a .. b' is already a set — so quantifying over it binds the variable
+    to the set itself and is always wrong. Validation rejects it with
+    feedback to use the bare range ('\\in a .. b'); the corrected spec
+    passes, and the rule is stated in the spec prompt."""
+    with MockLLMServer(
+        responses=[_reply(BRACED_RANGE_TLA), _reply(BRACED_RANGE_FIXED_TLA)]
+    ) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "set containing a set" in feedback
+    assert "\\in a .. b" in feedback
+    assert "(no TLC output)" in feedback  # structural problem: TLC never ran
+
+    # the rule is stated in the spec prompt too
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "{a .. b}" in system
+    assert "\\in a .. b" in system

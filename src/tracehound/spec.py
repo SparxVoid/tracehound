@@ -16,10 +16,18 @@ never becomes non-vacuous is reported as **inconclusive** — never as "no
 violation". The reply also carries ``assumptions``: the explicit
 preconditions on environment events (acks, replies, timeouts), which the
 report lists next to each counterexample trace.
+
+Spec pitfalls: validation also rejects two generated-spec shapes and feeds
+them back like every other structural problem — an integer constant that
+shares a name with a module-level constant in the analyzed source but
+carries a different value, and quantification over '{a .. b}': 'a .. b' is
+already a set, so the braces make a set containing a set and are always
+wrong (the bare '\\in a .. b' form is the fix).
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import tempfile
@@ -66,6 +74,11 @@ Hard rules:
 - An invariant may not quantify over a set that is always empty (e.g.
   "\\A m \\in {} : ..."): such an invariant is vacuously true and fails
   validation. Quantify only over sets the model can actually populate.
+- A range "a .. b" is ALREADY a set: never wrap it in braces. Writing
+  "\\A x \\in {a .. b} : ..." quantifies over a set CONTAINING a set (a
+  singleton whose element is the range) — always wrong, rejected at
+  validation. Write the bare range instead: "\\A x \\in a .. b : ..."
+  (same for "\\E" and for every other "\\in" range).
 - Every invariant must be able to be FALSE in some state: never write a
   tautology ("x = x", "x <= x", "x < x + 1", "TRUE", "P => P"). A
   tautology can never be violated, so checking it proves nothing; it is
@@ -323,6 +336,118 @@ def _empty_set_invariant_problems(tla: str, invariant_names: list[str]) -> list[
             problems.append(
                 f"invariant '{name}' quantifies over the empty set {{}} — it is "
                 "vacuously true; quantify only over a set the model can populate"
+            )
+    return problems
+
+
+# --- spec pitfalls: braced ranges + constant fidelity -------------------------
+#
+# '{a .. b}' is a set CONTAINING a set: 'a .. b' is already a set, so the
+# braces wrap it in a singleton and a quantifier over it binds the variable
+# to the set itself — always wrong; the range is used bare: '\in a .. b'.
+# Set comprehensions ('{x \in S : P}') are a different, legitimate form:
+# their brace content carries a top-level ':'.
+#
+# An integer constant in the spec that shares a name with a module-level
+# integer constant in the analyzed source must carry the source's value:
+# the spec models THAT source, so a same-named constant with a different
+# value silently checks a different program. Bounds the spec gives a
+# DIFFERENT name stay free — they are the spec's own vocabulary. Only
+# plain integer literals are decided on both sides (a spec RHS that is an
+# expression, a source value that is not a literal): the rest stays
+# silent — never guess.
+
+# '\in' followed by a brace group without nested braces; the content is
+# checked for a bare range before anything is flagged.
+_SET_IN_SET_QUANT_RE = re.compile(r"\\in\s+\{([^{}]*)\}")
+
+# A top-level operator definition whose right-hand side is one integer
+# literal ('NAME == 5'); comments are stripped before matching.
+_TLA_INT_CONST_RE = re.compile(r"^([A-Za-z_]\w*)\s*==\s*(-?\d+)\s*$", re.M)
+
+
+def _set_in_set_quant_problems(tla: str) -> list[str]:
+    """Quantifying (or testing membership) over '{a .. b}' — a set
+    containing a set — is always wrong and fails validation."""
+    problems: list[str] = []
+    if not tla:
+        return problems
+    body = _strip_comments(tla)
+    for m in _SET_IN_SET_QUANT_RE.finditer(body):
+        inner = m.group(1)
+        if ".." in inner and ":" not in inner:
+            problems.append(
+                "quantifier range '{" + inner.strip() + "}' is a set containing "
+                "a set: 'a .. b' is already a set, so the braces wrap it in a "
+                "singleton and the quantified variable would range over the "
+                "set itself — use '\\in a .. b' (the bare range), never "
+                "'\\in {a .. b}'"
+            )
+    return problems
+
+
+def _int_literal(node: ast.expr) -> int | None:
+    """Integer value of a literal expression node (an int constant, with a
+    leading unary minus allowed); None for anything else. bool is excluded
+    even though Python treats it as an int subclass."""
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    ):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _int_literal(node.operand)
+        if inner is not None:
+            return -inner
+    return None
+
+
+def _module_int_constants(source_text: str | None) -> dict[str, int]:
+    """Module-level integer constants of the analyzed source (name -> value):
+    top-level assignments of integer literals only. An absent or unparseable
+    source yields no constants — the fidelity check stays silent."""
+    if not source_text:
+        return {}
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return {}
+    constants: dict[str, int] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        ivalue = _int_literal(value)
+        if ivalue is None:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                constants[target.id] = ivalue
+    return constants
+
+
+def _constant_mismatch_problems(tla: str, source_constants: dict[str, int]) -> list[str]:
+    """An integer constant in the spec that shares a name with a module-level
+    integer constant in the analyzed source must carry the source's value."""
+    problems: list[str] = []
+    if not tla or not source_constants:
+        return problems
+    body = _strip_comments(tla)
+    for m in _TLA_INT_CONST_RE.finditer(body):
+        name, value = m.group(1), int(m.group(2))
+        source_value = source_constants.get(name)
+        if source_value is not None and source_value != value:
+            problems.append(
+                f"spec constant '{name} == {value}' contradicts the source "
+                f"module-level constant '{name} = {source_value}': an integer "
+                f"constant in the spec that shares a name with a source "
+                f"constant must have the same value — use {source_value}, or "
+                f"give the operator a different name if it models a different "
+                f"bound"
             )
     return problems
 
@@ -754,11 +879,16 @@ def _tautology_problems(tla: str, invariant_names: list[str]) -> list[str]:
 
 
 def _validate_structure(
-    payload: object, module_name: str, invariant_names: list[str]
+    payload: object,
+    module_name: str,
+    invariant_names: list[str],
+    source_constants: dict[str, int] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Structural checks before TLC runs. Returns (problems, defined_names):
     ``defined_names`` lists the invariant operator names actually present in
-    the tla (raw model name when valid, else the sanitized variant)."""
+    the tla (raw model name when valid, else the sanitized variant).
+    ``source_constants`` (when given) enables the constant-fidelity check:
+    same-named integer constants must agree with the analyzed source."""
     problems, tla, cfg = _validate_structure_head(payload, module_name)
     if problems and not isinstance(payload, dict):
         return problems, []
@@ -768,6 +898,8 @@ def _validate_structure(
     problems = problems + _validate_assumptions(payload)
     problems = problems + _empty_set_invariant_problems(tla, invariant_names)
     problems = problems + _tautology_problems(tla, invariant_names)
+    problems = problems + _set_in_set_quant_problems(tla)
+    problems = problems + _constant_mismatch_problems(tla, source_constants or {})
     return problems, defined
 
 
@@ -894,6 +1026,7 @@ def build_spec(
     tlc_timeout: float = DEFAULT_SPEC_TLC_TIMEOUT_S,
     jar: str | Path | None = None,
     java: str | None = None,
+    source_text: str | None = None,
 ) -> SpecArtifacts:
     """Run the spec stage: validated model in, TLC-checkable spec out.
 
@@ -908,6 +1041,11 @@ def build_spec(
     A model with zero invariants stops immediately with ``inconclusive``
     (review finding 4): there is nothing to model-check, and the spec
     stage never invents an invariant to have something to check.
+
+    When ``source_text`` is given, integer constants in the spec that share
+    a name with module-level constants in the source must carry the source's
+    values (spec pitfalls); mismatches are fed back like every other
+    structural problem.
     """
     if not model.invariants:
         return SpecArtifacts(
@@ -921,6 +1059,7 @@ def build_spec(
                 "model-check; the spec stage never invents an invariant"
             ],
         )
+    source_constants = _module_int_constants(source_text)
     # NOTE: .replace() instead of .format() — the system template contains a
     # literal JSON example with braces that .format() would try to parse.
     system = SYSTEM_PROMPT_TEMPLATE.replace("{header}", MODULE_TEMPLATE.format(name=module_name))
@@ -946,7 +1085,10 @@ def build_spec(
             tlc_output = ""
         else:
             problems, defined_names = _validate_structure(
-                payload, module_name, [inv.name for inv in model.invariants]
+                payload,
+                module_name,
+                [inv.name for inv in model.invariants],
+                source_constants,
             )
             vacuity = []
             if not problems:

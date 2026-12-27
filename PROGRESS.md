@@ -877,6 +877,74 @@ eval/set1; the regression fixtures are self-contained tmp-dir modules.
 
 ---
 
+## Spec pitfalls: constant fidelity + braced-range quantification — fix/spec-pitfalls, 2026-12-27 22:33 (Europe/Oslo) — verified, 148/148 tests
+
+Two generated-spec shapes that silently diverge from the analyzed source are
+now rejected at spec validation and fed back like every other structural
+problem. Branch `fix/spec-pitfalls` (from `main`); not merged.
+
+1. **Constant fidelity.** An integer constant in the spec (`NAME == 5`) that
+   shares a name with a module-level integer constant in the source
+   (`NAME = 3`) must carry the source's value — the spec models THAT source,
+   and a same-named constant with a different value silently model-checks a
+   different program. Mismatches are rejected with feedback naming both
+   values. Bounds under a DIFFERENT name stay free (the spec's own
+   vocabulary). Only plain integer literals are decided on both sides — a
+   spec RHS that is an expression, or a source value that is not a literal,
+   stays silent (never guess). Source constants are extracted with `ast`:
+   top-level `Assign`/`AnnAssign` of int literals (unary minus included),
+   bools excluded. `build_spec` gained an optional `source_text`; pipeline
+   stage 2 passes the source text it already read in stage 1.
+2. **Braced-range quantification.** `"\A x \in {a .. b} : ..."` — or any
+   `"\in"` whose range is a brace group wrapping a bare range — is a set
+   CONTAINING a set: `a .. b` is already a set, so the braces make a
+   singleton and the bound variable would range over the set itself. Always
+   wrong; the feedback says to use `"\in a .. b"` (the bare range). Set
+   comprehensions (`{x \in S : P}` — brace content with a top-level `:`)
+   are the legitimate different form and are not flagged. The rule is also
+   added to the spec prompt's hard rules.
+
+Both checks run on the comment-stripped tla inside `_validate_structure`,
+before TLC — a rejected spec never reaches TLC.
+
+### Changes
+
+- `src/tracehound/spec.py`: new `_set_in_set_quant_problems`,
+  `_int_literal`, `_module_int_constants`, `_constant_mismatch_problems`;
+  wired into `_validate_structure` (optional `source_constants`);
+  `build_spec` takes an optional `source_text`; prompt bullet; module
+  docstring.
+- `src/tracehound/pipeline.py`: stage 2 passes `source_text` to
+  `build_spec`.
+- `tests/test_spec_stage.py`: one regression test per rule
+  (`test_spec_constant_matching_source_name_must_match_value`,
+  `test_quantification_over_braced_range_rejected`) — mock LLM + real TLC.
+  The constant test also pins that the source value passes and that a
+  differently named bound is free; the braced-range test also pins the
+  prompt bullet.
+- `README.md`: spec-stage paragraph documents both rules.
+- Nothing was tuned against `eval/set1`; the fixtures are self-contained.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/test_spec_stage.py -k "braced_range or matching_source_name" -v
+tests/test_spec_stage.py::test_spec_constant_matching_source_name_must_match_value PASSED [ 50%]
+tests/test_spec_stage.py::test_quantification_over_braced_range_rejected PASSED [100%]
+2 passed, 27 deselected in 7.44s
+
+$ .venv/Scripts/python.exe -m pytest tests/
+148 passed in 122.65s (0:02:02)
+```
+
+148 = the previous 146 + the two new regression tests; the full suite is
+green with real TLC. A `-W error` scratch probe (deleted afterwards) checked
+the rendered prompt bullet, the `ast` extraction edge cases
+(bool/str/function-local/annotated/negative), the comprehension and
+empty-set exemptions, and comment-stripped constant matching.
+
+---
+
 
 
 

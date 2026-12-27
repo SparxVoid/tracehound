@@ -226,6 +226,7 @@ def run_pipeline(
             tlc_timeout=config.tlc_timeout,
             jar=jar,
             java=java,
+            source_text=source_text,
         )
         record.spec_artifacts = artifacts
         spec_dir = run_dir / "spec"

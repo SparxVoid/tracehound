@@ -79,7 +79,11 @@ runs with coverage statistics, and every action must be able to fire and
 change state and every variable must change somewhere. A vacuous check is
 reported as **inconclusive** — never as "no violation" — and the reason is
 fed back to the modeler. Invariants quantifying over an always-empty set
-fail validation. A model with **zero invariants** stops with
+fail validation. An integer constant in the spec that shares a name with a
+module-level constant in the source must carry the source's value, and
+quantifying over a braced range ("{a .. b}" — the range is already a set,
+so the braces make a set containing a set) fails validation the same way.
+A model with **zero invariants** stops with
 **inconclusive**: the spec stage never invents an invariant to have
 something to check. Every invariant must also be able to be **false** in
 some state: provable tautologies ("x = x", "x <= x") are rejected at
