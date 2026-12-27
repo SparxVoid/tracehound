@@ -1,0 +1,171 @@
+"""End-to-end demo run: examples/retry_ack.py through the full pipeline.
+
+The LLM replies are scripted (mock server); the TLA+ spec below is checked
+by REAL TLC and the reproduction test runs under REAL pytest against the
+real demo module. Expected outcome: the known bug (duplicate send survives
+ack) is modelled, TLC finds the violation, the repro test fails on the
+original code for the predicted reason -> CONFIRMED.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from tracehound.cli import main
+from mock_llm import MockLLMServer
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+DEMO_SOURCE = EXAMPLES / "retry_ack.py"
+
+_lines = DEMO_SOURCE.read_text(encoding="utf-8").splitlines()
+
+
+def _line_of(fragment: str, start: int = 0) -> int:
+    for i in range(start, len(_lines)):
+        if fragment in _lines[i]:
+            return i + 1  # 1-based
+    raise AssertionError(f"fragment not found in demo source: {fragment!r}")
+
+
+MODEL_JSON = {
+    "states": [
+        {
+            "name": "retries",
+            "description": "Global count of delivery attempts.",
+            "citations": [{"start_line": _line_of("self.retries = 0"), "end_line": _line_of("self.retries = 0")}],
+        },
+        {
+            "name": "acked",
+            "description": "Set of acknowledged message ids.",
+            "citations": [{"start_line": _line_of("self.acked = set()"), "end_line": _line_of("self.acked = set()")}],
+        },
+        {
+            "name": "buffer",
+            "description": "List of buffered message ids.",
+            "citations": [{"start_line": _line_of("self.buffer = []"), "end_line": _line_of("self.buffer = []")}],
+        },
+    ],
+    "events": [
+        {
+            "name": "send",
+            "description": "Buffers a message id for delivery while the retry bound allows.",
+            "citations": [
+                {"start_line": _line_of("def send"), "end_line": _line_of("if msg_id in self.acked") + 2}
+            ],
+        },
+        {
+            "name": "ack",
+            "description": "Acknowledges a message id and removes one buffer occurrence.",
+            "citations": [
+                {"start_line": _line_of("def ack"), "end_line": _line_of("self.buffer.remove(msg_id)") + 1}
+            ],
+        },
+    ],
+    "invariants": [
+        {
+            "name": "acked_not_pending",
+            "description": "an acked message must never remain in the buffer",
+            "citations": [
+                {"start_line": _line_of("An acknowledged message must never remain"), "end_line": _line_of("An acknowledged message must never remain")}
+            ],
+        },
+    ],
+    "notes": "",
+}
+
+# A bounded TLA+ abstraction of RetryBuffer: message ids {1, 2}, at most
+# MAX_RETRIES (3) buffered sends, ack removes one occurrence. The invariant
+# is violated by Send(1), Send(1), Ack(1) — the demo's known bug.
+SPEC_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers, FiniteSets, Sequences
+MsgIds == {1, 2}
+VARIABLE buffer, acked, retries
+Init == /\\ buffer = <<>>
+        /\\ acked = {}
+        /\\ retries = 0
+Contains(s, id) == \\E i \\in 1..Len(s) : s[i] = id
+RemoveOne(s, id) ==
+    IF ~Contains(s, id) THEN s
+    ELSE
+        LET k == CHOOSE i \\in 1..Len(s) : s[i] = id
+        IN SubSeq(s, 1, k - 1) \\o SubSeq(s, k + 1, Len(s))
+Send(id) ==
+    /\\ id \\notin acked
+    /\\ retries' = retries + 1
+    /\\ IF retries + 1 <= 3
+       THEN buffer' = buffer \\o <<id>>
+       ELSE buffer' = buffer
+    /\\ acked' = acked
+Ack(id) ==
+    /\\ acked' = acked \\cup {id}
+    /\\ buffer' = RemoveOne(buffer, id)
+    /\\ retries' = retries
+Next == \\E id \\in MsgIds : ((retries < 3 /\\ Send(id)) \\/ Ack(id))
+Spec == Init /\\ [][Next]_<<buffer, acked, retries>>
+AckedNotPending == \\A id \\in MsgIds : id \\in acked => ~Contains(buffer, id)
+Inv == AckedNotPending
+====
+"""
+
+CFG = "SPECIFICATION Spec\nINVARIANT Inv\n"
+
+REPRO_TEST = (
+    "from retry_ack import RetryBuffer\n"
+    "\n"
+    "\n"
+    "def test_repro_acked_not_pending():\n"
+    "    rb = RetryBuffer()\n"
+    "    rb.send('a')\n"
+    "    rb.send('a')  # duplicate send — the known bug\n"
+    "    rb.ack('a')\n"
+    "    if rb.has_pending('a'):\n"
+    "        raise AssertionError(\n"
+    '            "INVARIANT VIOLATED: acked_not_pending - an acked message must never remain in the buffer"\n'
+    "        )\n"
+)
+
+
+def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(MODEL_JSON),
+        json.dumps({"tla": SPEC_TLA, "cfg": CFG}),
+        json.dumps({"test_code": REPRO_TEST}),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        monkeypatch.setenv("TRACEHOUND_BASE_URL", srv.base_url)
+        monkeypatch.setenv("TRACEHOUND_MODEL", "mock-model")
+        monkeypatch.setenv("TRACEHOUND_API_KEY", "***" + "-key")
+        exit_code = main(["run", str(DEMO_SOURCE), "--runs-dir", str(runs_dir)])
+
+    assert exit_code == 0, "pipeline should complete"
+    run_dirs = list(runs_dir.iterdir())
+    assert len(run_dirs) == 1
+    run_dir = run_dirs[0]
+
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["stages"]["model"]["status"] == "ok"
+    assert record["stages"]["spec"]["tlc_status"] == "violation"
+    assert record["stages"]["spec"]["tlc_invariant"] == "Inv"
+    assert record["finding"] == {
+        "kind": "confirmed",
+        "invariant": "acked_not_pending",
+        "description": "an acked message must never remain in the buffer",
+    }
+
+    # the counterexample trace ends with the acked message still buffered
+    spec_json = json.loads((run_dir / "spec" / "spec.json").read_text(encoding="utf-8"))
+    trace = spec_json["tlc_trace"] if "tlc_trace" in spec_json else None
+    assert trace, "expected a counterexample trace"
+
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "CONFIRMED" in report
+    assert "acked_not_pending" in report
+
+    pytest_out = (run_dir / "repro" / "pytest_output.txt").read_text(encoding="utf-8")
+    assert "INVARIANT VIOLATED: acked_not_pending" in pytest_out
+    # the demo module itself was not modified by the run
+    original = DEMO_SOURCE.read_text(encoding="utf-8")
+    assert "BUG: no de-duplication" in original

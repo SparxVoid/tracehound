@@ -46,6 +46,13 @@ Hard rules:
 - The state space MUST be finite: bound every counter, queue and set with
   concrete numbers defined as operators (== ). No CONSTANTS, no unbounded
   sequences, no recursion without a base case.
+- Sequence operators (from Sequences): concatenation is the INFIX operator
+  \\o (write "s \\o t", never "s Append t"); Append(s, e) appends one element;
+  Head(s)/Tail(s)/Len(s)/SubSeq(s, m, n) are available (there are no hd/tl).
+- Operator definitions are NOT recursive: an operator may not refer to
+  itself. Use CHOOSE/LET/SubSeq/SelectSeq or a helper relation instead.
+- EVERY action must define (frame) EVERY variable: if an action does not
+  change a variable, write "x' = x" or "UNCHANGED x" for it explicitly.
 - Do not use THEOREM (no SMT solver is configured); invariants go through the cfg.
 - Keep the model small and faithful: do not add behavior absent from the model.
 """
@@ -102,6 +109,7 @@ class SpecArtifacts:
             "tlc_status": self.tlc_status,
             "tlc_exit_code": self.tlc_exit_code,
             "tlc_invariant": self.tlc_invariant,
+            "tlc_trace": [dict(s) for s in self.tlc_trace],
             "tlc_errors_preview": self.tlc_output[:500],
         }
 

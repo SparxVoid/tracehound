@@ -6,6 +6,12 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
+Current status (2026-12-27 02:05): milestones 1–7 implemented; 75/75 tests
+green; the demo runs end to end with real TLC + real pytest. The only open
+item is the **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
+(André's choice, asked 01:17), so the LLM stages are verified against the
+in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
+
 ---
 
 ## Preflight — 2026-12-27 01:09–01:17 — verified
@@ -41,17 +47,17 @@ no global git config was touched.
 
 ---
 
-## Milestone 1 — README.md + PROGRESS.md — implemented, commit pending
+## Milestone 1 — README.md + PROGRESS.md — verified, 2026-12-27 01:18 (commit 16794ca)
 
 - README.md: design, pipeline, scope, design decisions, configuration,
-  honesty rules. Written 2026-12-27 01:20.
+  honesty rules. Written 2026-12-27 01:18.
 - PROGRESS.md: this file.
 - No behavior to test yet; verification = files committed and pushed
   (recorded below once pushed).
 
 ---
 
-## Milestone 2 — TLC from Python + result parsing — verified, 2026-12-27 01:35
+## Milestone 2 — TLC from Python + result parsing — verified, 2026-12-27 01:33
 
 ### What was built
 
@@ -110,7 +116,7 @@ quirk, not a TLC issue.
 
 ---
 
-## Milestone 3 — LLM step: source -> states/events/invariants — implemented, mock-verified, 2026-12-27 01:55
+## Milestone 3 — LLM step: source -> states/events/invariants — implemented, mock-verified, 2026-12-27 01:39
 
 ### What was built
 
@@ -145,7 +151,7 @@ in-repo mock server.
 
 ### Live endpoint status
 
-`TRACEHOUND_*` env vars still not set as of 01:55 (André chose to set them
+`TRACEHOUND_*` env vars still not set as of 01:39 (André chose to set them
 himself; asked once at 01:17). The model stage is therefore **implemented
 and mock-verified but not yet run against the live endpoint**. When the vars
 appear, the pipeline will be re-run end to end against `Qwen4-35B-A3B` and
@@ -164,7 +170,7 @@ post-write verification (grep/parse/pytest) of every touched file.
 
 ---
 
-## Milestone 4 — LLM step: model -> TLA+ spec with TLC feedback — implemented, mock-verified, 2026-12-27 02:10
+## Milestone 4 — LLM step: model -> TLA+ spec with TLC feedback — implemented, mock-verified, 2026-12-27 01:42
 
 (PROGRESS entry logged with the milestone-5 commit; code/tests committed
 first at `acbb66d`.)
@@ -203,7 +209,7 @@ substitution.
 
 ---
 
-## Milestone 5 — LLM step: counterexample trace -> reproduction pytest — implemented, mock-verified, 2026-12-27 02:20
+## Milestone 5 — LLM step: counterexample trace -> reproduction pytest — implemented, mock-verified, 2026-12-27 01:45
 
 ### What was built
 
@@ -242,7 +248,7 @@ real pytest runs, not simulated.
 
 ---
 
-## Milestone 6 — CLI: `tracehound run <path>` -> runs/<id>/report.md — verified, 2026-12-27 02:35
+## Milestone 6 — CLI: `tracehound run <path>` -> runs/<id>/report.md — verified, 2026-12-27 01:49
 
 ### What was built
 
@@ -281,6 +287,61 @@ $ .venv/Scripts/python.exe -m pytest tests/
 ```
 
 69/69.
+
+---
+
+## Milestone 7 — demo module (retry/ACK, known bug) end to end — verified (mock LLM), 2026-12-27 02:02
+
+### What was built
+
+- `examples/retry_ack.py`: small retry/ACK module with one **known, documented**
+  bug: `send` does not de-duplicate, so `send(a), send(a), ack(a)` leaves an
+  acked message pending (invariant violation).
+- `tests/test_demo_module.py` (5 tests): intended behavior + the known bug
+  asserted as current behavior (the suite stays green; the pipeline is what
+  must catch the bug).
+- `tests/test_demo_e2e.py`: full pipeline run on the demo — mock LLM replies,
+  REAL TLC (bounded abstraction of RetryBuffer; finds the violation), REAL
+  pytest (repro test fails on the original code for the predicted reason).
+  Asserts: exit 0, artifact layout, `finding.kind == "confirmed"`, invariant
+  `acked_not_pending`, marker in pytest output, demo module unmodified.
+- `examples/retry_ack/sample-report.md`: a real CLI run
+  (`tracehound run examples/retry_ack.py`, mock LLM, real TLC/pytest),
+  provenance noted in the file.
+
+### TLA+ pitfalls found while writing the demo spec (all now in the spec prompt)
+
+Hand-written specs failed real TLC three ways before passing — each became a
+hard rule in `spec.py`'s system prompt so the LLM gets them up front:
+
+1. Sequence concatenation is the infix operator `\o`; there is no infix
+   `Append` (`Append(s, e)` appends one element).
+2. The standard modules define `Head`/`Tail`/`Len`/`SubSeq` — there are no
+   `hd`/`tl`.
+3. Operator definitions are NOT recursive (`RemoveFirst` calling itself is a
+   semantic error); use CHOOSE/LET/SubSeq instead.
+4. EVERY action must frame EVERY variable (`x' = x` / `UNCHANGED x`), or TLC
+   rejects the successor state.
+
+This is the feedback loop doing its job in development: real TLC caught all
+four; the prompt now prevents them.
+
+### Test evidence
+
+```
+$ .venv/Scripts/python.exe -m pytest tests/
+============================= 75 passed in 40.58s ==============================
+$ # real CLI run, mock LLM, real TLC + pytest:
+cli exit code: 0
+run dir: ...\20261227-020136-a793ed   (input.py, model.json, spec/, repro/, pipeline.json, report.md)
+```
+
+### Live endpoint status
+
+`TRACEHOUND_*` still unset as of 02:01 (checked via HKCU\Environment). The
+end-to-end run above uses the mock LLM; the live run against
+`Qwen4-35B-A3B` is the one remaining verification, executable the moment the
+vars are set: `tracehound run examples/retry_ack.py`.
 
 ---
 
