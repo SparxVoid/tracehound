@@ -16,7 +16,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-DEFAULT_TIMEOUT_S = 120.0
+DEFAULT_TIMEOUT_S = 1800.0
 RETRIABLE_STATUS = {429, 500, 502, 503, 504}
 
 
@@ -85,6 +85,22 @@ class LLMClient:
                     last_error = LLMError(f"connection error: {exc.reason}")
                     continue
                 raise LLMError(f"connection error talking to {url}: {exc.reason}") from None
+            except TimeoutError:
+                # urlopen raises TimeoutError (socket.timeout) on a timeout;
+                # it is NOT a URLError and used to escape chat() uncaught.
+                if attempt < self.max_retries:
+                    last_error = LLMError(f"request timed out after {self.timeout}s")
+                    continue
+                raise LLMError(
+                    f"LLM request timed out after {self.timeout}s talking to {url}"
+                ) from None
+            except OSError as exc:
+                # Transport-level failures urllib does not wrap (e.g. a
+                # connection reset while reading the response).
+                if attempt < self.max_retries:
+                    last_error = LLMError(f"connection error: {exc}")
+                    continue
+                raise LLMError(f"connection error talking to {url}: {exc}") from None
             except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
                 raise LLMError(f"malformed response from {url}: {exc}") from None
         raise LLMError(f"retries exhausted: {last_error}")

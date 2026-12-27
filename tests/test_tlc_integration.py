@@ -113,5 +113,18 @@ def test_resolve_jar_priority(tmp_path, monkeypatch):
         resolve_jar(tmp_path / "missing.jar")
 
 
+def test_multivariable_violation_real_tlc(tmp_path):
+    """Regression (real TLC): multi-variable counterexample traces must
+    carry every variable's value, not just the first one."""
+    _prepare(tmp_path, "MultiToy")
+    result = run_tlc(tmp_path, "MultiToy", jar=JAR, workdir=tmp_path)
+    assert result.status == "violation"
+    assert result.invariant == "Inv"
+    assert len(result.trace) == 4
+    for state in result.trace:
+        assert set(state.vars) == {"x", "y"}, state.vars
+    assert result.trace[-1].vars == {"x": "3", "y": "0"}
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,14 +1,15 @@
 > **Provenance:** generated 2026-12-27 by `tracehound run examples/retry_ack.py`
 > with the in-repo mock LLM server (scripted replies). All TLC model checks and
-> pytest runs in this report are real. See PROGRESS.md, milestone 7.
+> pytest runs in this report are real. See PROGRESS.md, milestone 7 and the
+> post-review fixes section.
 
 ---
 
 # tracehound report
 
-- run: `20261227-020136-a793ed`
-- started: 2026-12-27 02:01:36
-- finished: 2026-12-27 02:01:38
+- run: `20261227-101818-d6b66e`
+- started: 2026-12-27 10:18:18
+- finished: 2026-12-27 10:18:20
 - source: `C:\dev\tracehound\examples\retry_ack.py`
 - python: 3.13.17
 
@@ -44,7 +45,7 @@ The invariant `acked_not_pending` is violated on the original code: the generate
 ## TLA+ spec and TLC check
 
 - generation attempts: 1
-- TLC result: **violation** (invariant `Inv`)
+- TLC result: **violation** (invariant `acked_not_pending`)
 
 ```tla
 ---- MODULE Model ----
@@ -73,8 +74,7 @@ Ack(id) ==
     /\ retries' = retries
 Next == \E id \in MsgIds : ((retries < 3 /\ Send(id)) \/ Ack(id))
 Spec == Init /\ [][Next]_<<buffer, acked, retries>>
-AckedNotPending == \A id \in MsgIds : id \in acked => ~Contains(buffer, id)
-Inv == AckedNotPending
+acked_not_pending == \A id \in MsgIds : id \in acked => ~Contains(buffer, id)
 ====
 ```
 
@@ -82,17 +82,17 @@ TLC config:
 
 ```
 SPECIFICATION Spec
-INVARIANT Inv
+INVARIANT acked_not_pending
 ```
 
 ### Counterexample trace
 
 | state | step | variables |
 |---|---|---|
-| 1 | Initial predicate |  |
-| 2 | Next line 25, col 30 to line 25, col 52 of module Model |  |
-| 3 | Next line 25, col 30 to line 25, col 52 of module Model |  |
-| 4 | Ack(1) line 22, col 5 to line 24, col 25 of module Model |  |
+| 1 | Initial predicate | `buffer` = <<>>, `retries` = 0, `acked` = {} |
+| 2 | Next line 25, col 30 to line 25, col 52 of module Model | `buffer` = <<1>>, `retries` = 1, `acked` = {} |
+| 3 | Next line 25, col 30 to line 25, col 52 of module Model | `buffer` = <<1, 1>>, `retries` = 2, `acked` = {} |
+| 4 | Ack(1) line 22, col 5 to line 24, col 25 of module Model | `buffer` = <<1>>, `retries` = 2, `acked` = {1} |
 
 ## Reproduction test
 
@@ -133,7 +133,7 @@ test_repro.py:10: in test_repro_acked_not_pending
 E   AssertionError: INVARIANT VIOLATED: acked_not_pending - an acked message must never remain in the buffer
 =========================== short test summary info ===========================
 FAILED test_repro.py::test_repro_acked_not_pending - AssertionError: INVARIAN...
-============================== 1 failed in 0.03s ==============================
+============================== 1 failed in 0.04s ==============================
 ```
 
 ## Stage status

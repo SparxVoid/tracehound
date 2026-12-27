@@ -72,12 +72,19 @@ def _client_for(config: Config) -> LLMClient:
 def _pick_repro_invariant(model: StateModel | None, tlc_invariant: str | None) -> tuple[str, str]:
     """Choose the invariant name/description the reproduction test targets.
 
-    With exactly one modeled invariant, use its name (what a human cares
-    about); otherwise fall back to the TLA+ invariant name from the spec.
+    TLC reports the name of the violated invariant operator; match it
+    against the modeled invariants first so the report uses the human-facing
+    name and description. Fall back to the single modeled invariant, then
+    to the raw TLA+ name.
     """
-    if model is not None and len(model.invariants) == 1:
-        inv = model.invariants[0]
-        return inv.name, inv.description
+    if model is not None:
+        if tlc_invariant:
+            for inv in model.invariants:
+                if inv.name == tlc_invariant:
+                    return inv.name, inv.description
+        if len(model.invariants) == 1:
+            inv = model.invariants[0]
+            return inv.name, inv.description
     name = tlc_invariant or "Invariant"
     return name, f"TLA+ invariant {name} from the generated spec"
 

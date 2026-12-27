@@ -104,12 +104,11 @@ Ack(id) ==
     /\\ retries' = retries
 Next == \\E id \\in MsgIds : ((retries < 3 /\\ Send(id)) \\/ Ack(id))
 Spec == Init /\\ [][Next]_<<buffer, acked, retries>>
-AckedNotPending == \\A id \\in MsgIds : id \\in acked => ~Contains(buffer, id)
-Inv == AckedNotPending
+acked_not_pending == \\A id \\in MsgIds : id \\in acked => ~Contains(buffer, id)
 ====
 """
 
-CFG = "SPECIFICATION Spec\nINVARIANT Inv\n"
+CFG = "SPECIFICATION Spec\nINVARIANT acked_not_pending\n"
 
 REPRO_TEST = (
     "from retry_ack import RetryBuffer\n"
@@ -148,7 +147,8 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
     record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
     assert record["stages"]["model"]["status"] == "ok"
     assert record["stages"]["spec"]["tlc_status"] == "violation"
-    assert record["stages"]["spec"]["tlc_invariant"] == "Inv"
+    # regression (fix 3): the violated invariant is named, not a bare "Inv"
+    assert record["stages"]["spec"]["tlc_invariant"] == "acked_not_pending"
     assert record["finding"] == {
         "kind": "confirmed",
         "invariant": "acked_not_pending",
@@ -157,8 +157,11 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
 
     # the counterexample trace ends with the acked message still buffered
     spec_json = json.loads((run_dir / "spec" / "spec.json").read_text(encoding="utf-8"))
-    trace = spec_json["tlc_trace"] if "tlc_trace" in spec_json else None
+    trace = spec_json.get("tlc_trace")
     assert trace, "expected a counterexample trace"
+    # regression (fix 2): every traced state carries ALL variable values
+    for s in trace:
+        assert set(s["vars"]) >= {"buffer", "retries", "acked"}, s
 
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "CONFIRMED" in report

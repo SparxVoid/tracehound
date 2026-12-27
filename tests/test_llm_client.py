@@ -100,3 +100,18 @@ def test_extract_json_top_level_array():
 def test_extract_json_failure_raises():
     with pytest.raises(LLMError, match="no JSON"):
         extract_json("I cannot help with that.")
+
+
+def test_timeout_raises_clean_llm_error():
+    """Regression (fix 4): urlopen timeouts raise TimeoutError, which is NOT
+    a URLError — it used to escape chat() uncaught and surface as a raw
+    traceback. Timeouts are now transport-level failures: retried, then a
+    clean LLMError whose message states the timeout, with no traceback."""
+    with MockLLMServer(responses=["__sleep__:2"]) as srv:
+        client = _client(srv.base_url, timeout=0.3, max_retries=0)
+        with pytest.raises(LLMError) as exc_info:
+            client.chat([{"role": "user", "content": "hi"}])
+    msg = str(exc_info.value)
+    assert "timed out" in msg
+    assert "0.3" in msg
+    assert "Traceback" not in msg

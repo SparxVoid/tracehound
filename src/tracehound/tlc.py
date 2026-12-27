@@ -129,11 +129,17 @@ def _parse_trace(output: str) -> list[TraceState]:
         if current is None:
             continue
         current.raw_lines.append(line)
-        vm = _VAR_RE.match(line.strip())
+        # TLC joins multiple variable assignments with a leading "/\"
+        # conjunction marker (single-variable states have no prefix);
+        # strip it before matching so both forms parse.
+        matched = line.strip()
+        if matched.startswith("/\\"):
+            matched = matched[2:].lstrip()
+        vm = _VAR_RE.match(matched)
         if vm:
             current.vars[vm.group(1)] = vm.group(2)
             last_var = vm.group(1)
-        elif line.strip():
+        elif matched:
             # Continuation of a multi-line value (e.g. a record literal).
             # Leading whitespace is preserved: it is part of TLC's output.
             if last_var is not None:

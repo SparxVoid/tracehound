@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Union
 
@@ -47,6 +48,12 @@ class _Handler(BaseHTTPRequestHandler):
         if response is None:
             self.send_error(500, "mock script exhausted")
             return
+        if response.startswith("__sleep__:"):
+            # Scripted delay: hold the response for N seconds. When the
+            # client's timeout is shorter it has already disconnected, so
+            # the write below may fail harmlessly.
+            time.sleep(float(response.split(":", 1)[1]))
+            response = "slept"
         if response.startswith("__status__:"):
             # Scripted failure: "__status__:429" -> respond with that status.
             code = int(response.split(":", 1)[1])
@@ -76,7 +83,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except OSError:
+            # Client disconnected (e.g. timed out on a __sleep__ response).
+            pass
 
     def log_message(self, *args: object) -> None:  # silence request logging
         pass

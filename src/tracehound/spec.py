@@ -13,6 +13,7 @@ fixes genuine spec bugs (syntax, semantics, bounding).
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,9 +41,15 @@ Hard rules:
 - The module header must be exactly: {header}
 - The tla string must be a complete, self-contained TLA+ module:
   ---- MODULE ... ---- ... ====  with EXTENDS (Integers, FiniteSets, Sequences as needed),
-  VARIABLE(S), Init, one action per modeled event, Next, Spec == Init /\\ [][Next]_vars,
-  and an invariant operator named Inv (conjoin several with /\\ ).
-- The cfg string must contain "SPECIFICATION Spec" and at least one "INVARIANT Inv" line.
+  VARIABLE(S), Init, one action per modeled event, Next, Spec == Init /\\ [][Next]_vars.
+- ONE invariant operator per modeled invariant, named EXACTLY after the
+  modeled invariant name (if a name is not a valid TLA+ identifier, sanitize
+  it by replacing invalid characters with "_" — and use that sanitized name
+  consistently). Do NOT conjoin the invariants into a single operator: TLC
+  reports the name of the violated invariant, and the report must say which
+  one it was.
+- The cfg string must contain "SPECIFICATION Spec" and exactly one
+  "INVARIANT <name>" line per invariant operator defined in the tla.
 - The state space MUST be finite: bound every counter, queue and set with
   concrete numbers defined as operators (== ). No CONSTANTS, no unbounded
   sequences, no recursion without a base case.
@@ -114,7 +121,7 @@ class SpecArtifacts:
         }
 
 
-def _validate_structure(payload: object, module_name: str) -> list[str]:
+def _validate_structure(payload: object, module_name: str, invariant_names: list[str]) -> list[str]:
     problems: list[str] = []
     if not isinstance(payload, dict):
         return [f"reply must be a JSON object, got {type(payload).__name__}"]
@@ -130,8 +137,31 @@ def _validate_structure(payload: object, module_name: str) -> list[str]:
         problems.append(f"tla must start with the module header: {MODULE_TEMPLATE.format(name=module_name)!r}")
     if tla and "====" not in tla:
         problems.append("tla module is missing the closing '====' line")
+    cfg_lines = [ln.strip() for ln in cfg.splitlines()]
     if cfg and "SPECIFICATION" not in cfg:
         problems.append("cfg must contain 'SPECIFICATION Spec'")
+    # Named-invariant rules: one operator per modeled invariant, one cfg
+    # line per operator. A combined 'Inv' hides which invariant TLC found
+    # violated, so the report could not name it — require separate names.
+    defined: list[str] = []
+    for name in invariant_names:
+        sanitized = re.sub(r"\W", "_", name)
+        if tla and re.search(rf"^{re.escape(name)}\s*==", tla, re.M):
+            defined.append(name)
+        elif tla and re.search(rf"^{re.escape(sanitized)}\s*==", tla, re.M):
+            defined.append(sanitized)
+        else:
+            problems.append(
+                f"tla must define the invariant '{name}' as its own operator "
+                f"'{name} == ...' (sanitize the name if it is not a valid TLA+ identifier); "
+                "do not conflate invariants into one operator"
+            )
+    if defined:
+        for name in defined:
+            if f"INVARIANT {name}" not in cfg_lines:
+                problems.append(f"cfg must contain the line 'INVARIANT {name}' for invariant '{name}'")
+    elif not invariant_names and cfg and not any(ln.startswith("INVARIANT ") for ln in cfg_lines):
+        problems.append("cfg must contain at least one 'INVARIANT <name>' line")
     return problems
 
 
@@ -185,7 +215,7 @@ def build_spec(
             problems = [f"reply was not valid JSON: {exc}"]
             tlc_output = ""
         else:
-            problems = _validate_structure(payload, module_name)
+            problems = _validate_structure(payload, module_name, [inv.name for inv in model.invariants])
             if not problems:
                 tla, cfg = payload["tla"], payload["cfg"]
                 problems, last_result, tlc_output = _check_with_tlc(

@@ -107,5 +107,22 @@ def test_violation_without_trace_section_still_reports_invariant():
     assert result.trace == []
 
 
+def test_multivariable_violation_vars_parsed():
+    """Regression: TLC joins multi-variable states with a '/\\' prefix.
+
+    The parser used to match only 'name = value' lines, so every variable
+    of a multi-variable state was silently dropped (empty variables column
+    in the report). Recorded from a real TLC run (MultiToy fixture).
+    """
+    result = parse_tlc_output(_recorded("multivar_violation.txt"), 12)
+    assert result.status == "violation"
+    assert result.invariant == "Inv"
+    assert len(result.trace) == 4
+    assert result.trace[0].vars == {"x": "0", "y": "0"}
+    assert result.trace[3].vars == {"x": "3", "y": "0"}
+    # no state may have an empty variables dict anymore
+    assert all(s.vars for s in result.trace)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -19,7 +19,8 @@ def test_from_env_required_only():
     assert cfg.java is None
     assert cfg.jar is None
     assert cfg.tlc_timeout == 300.0
-    assert cfg.llm_timeout == 120.0
+    # regression (fix 4): the LLM default timeout was raised 120 -> 1800 s
+    assert cfg.llm_timeout == 1800.0
 
 
 def test_from_env_strips_trailing_slash():

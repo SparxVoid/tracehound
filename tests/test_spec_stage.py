@@ -26,7 +26,7 @@ MODEL = StateModel(
     notes="",
 )
 
-VALID_CFG = "SPECIFICATION Spec\nINVARIANT Inv\n"
+VALID_CFG = "SPECIFICATION Spec\nINVARIANT bounded\n"
 
 VALID_TLA = """\
 ---- MODULE Model ----
@@ -36,7 +36,7 @@ Init == retries = 0
 Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
 Next == Send
 Spec == Init /\\ [][Next]_retries
-Inv == retries <= 3
+bounded == retries <= 3
 ====
 """
 
@@ -48,7 +48,7 @@ Init == retries = 0
 Send == retries' = y + 1
 Next == Send
 Spec == Init /\\ [][Next]_retries
-Inv == retries <= 3
+bounded == retries <= 3
 ====
 """
 
@@ -60,7 +60,7 @@ Init == retries = 0
 Send == retries' = retries + 1
 Next == Send
 Spec == Init /\\ [][Next]_retries
-Inv == retries >= 0
+bounded == retries >= 0
 ====
 """
 
@@ -72,7 +72,7 @@ Init == retries = 0
 Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
 Next == Send
 Spec == Init /\\ [][Next]_retries
-Inv == retries <= 2
+bounded == retries <= 2
 ====
 """
 
@@ -91,7 +91,7 @@ def test_happy_path_pass():
     assert artifacts.attempts == 1
     assert artifacts.tlc_status == "pass"
     assert artifacts.tla == VALID_TLA
-    assert "INVARIANT Inv" in artifacts.cfg
+    assert "INVARIANT bounded" in artifacts.cfg
     body = srv.requests[0]["body"]
     assert "retries" in body["messages"][1]["content"]  # model was passed in
 
@@ -101,7 +101,7 @@ def test_violation_ends_loop_successfully():
         artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
     assert artifacts.attempts == 1
     assert artifacts.tlc_status == "violation"
-    assert artifacts.tlc_invariant == "Inv"
+    assert artifacts.tlc_invariant == "bounded"
     assert len(artifacts.tlc_trace) == 4
     assert artifacts.tlc_trace[-1]["vars"] == {"retries": "3"}
 
@@ -136,7 +136,7 @@ def test_wrong_module_name_rejected_without_tlc():
 
 
 def test_cfg_missing_specification_rejected():
-    with MockLLMServer(responses=[_reply(VALID_TLA, "INVARIANT Inv\n"), _reply(VALID_TLA)]) as srv:
+    with MockLLMServer(responses=[_reply(VALID_TLA, "INVARIANT bounded\n"), _reply(VALID_TLA)]) as srv:
         artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
     assert artifacts.attempts == 2
     feedback = srv.requests[1]["body"]["messages"][-1]["content"]
@@ -166,5 +166,60 @@ def test_artifacts_round_trip():
     d = artifacts.to_dict()
     assert d["module_name"] == "Model"
     assert d["tlc_status"] == "violation"
-    assert d["tlc_invariant"] == "Inv"
+    assert d["tlc_invariant"] == "bounded"
     assert json.loads(json.dumps(d))["attempts"] == 1  # JSON-serializable
+
+
+# --- regression (fix 3): separate named invariants -------------------------
+
+TWO_MODEL = StateModel(
+    states=[ModelItem("state", "x", "Counter value.", [Citation(1, 1)])],
+    events=[ModelItem("event", "step", "Increments x up to 3.", [Citation(2, 3)])],
+    invariants=[
+        ModelItem("invariant", "non_negative", "x >= 0", [Citation(4, 4)]),
+        ModelItem("invariant", "upper_bound", "x <= 2", [Citation(4, 4)]),
+    ],
+    notes="",
+)
+
+TWO_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Step == x' = IF x < 3 THEN x + 1 ELSE x
+Spec == Init /\\ [][Step]_x
+non_negative == x >= 0
+upper_bound == x <= 2
+====
+"""
+
+TWO_CFG = "SPECIFICATION Spec\nINVARIANT non_negative\nINVARIANT upper_bound\n"
+
+
+def test_violated_invariant_is_named():
+    """Regression (fix 3): with separate named invariants, TLC's violation
+    names the exact operator and the artifacts carry that name — the report
+    can say WHICH invariant was violated."""
+    with MockLLMServer(responses=[_reply(TWO_TLA, TWO_CFG)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), TWO_MODEL, jar=JAR)
+    assert artifacts.tlc_status == "violation"
+    assert artifacts.tlc_invariant == "upper_bound"
+
+
+def test_combined_invariant_rejected_with_feedback():
+    """A single conjoined 'Inv' hides which invariant failed; validation
+    must reject it and feed the missing operator names back."""
+    combined_tla = TWO_TLA.replace(
+        "non_negative == x >= 0\nupper_bound == x <= 2", "Inv == x <= 2"
+    )
+    combined_cfg = "SPECIFICATION Spec\nINVARIANT Inv\n"
+    with MockLLMServer(
+        responses=[_reply(combined_tla, combined_cfg), _reply(TWO_TLA, TWO_CFG)]
+    ) as srv:
+        artifacts = build_spec(_client(srv.base_url), TWO_MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_invariant == "upper_bound"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "non_negative" in feedback
+    assert "upper_bound" in feedback

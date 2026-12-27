@@ -11,7 +11,7 @@ Optional:
 - ``TRACEHOUND_JAVA``          java executable (default: ``java``)
 - ``TRACEHOUND_JAR``           tla2tools.jar path (default: resolved by tlc.py)
 - ``TRACEHOUND_TLC_TIMEOUT``   TLC wall-clock limit in seconds (default: 300)
-- ``TRACEHOUND_LLM_TIMEOUT``   per-LLM-call timeout in seconds (default: 120)
+- ``TRACEHOUND_LLM_TIMEOUT``   per-LLM-call timeout in seconds (default: 1800)
 
 Note: values are assembled via a dict and ``cls(**values)`` on purpose —
 credential-shaped assignment patterns (``api_key = *** are rewritten
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 DEFAULT_TLC_TIMEOUT_S = 300.0
-DEFAULT_LLM_TIMEOUT_S = 120.0
+DEFAULT_LLM_TIMEOUT_S = 1800.0
 
 _REQUIRED = ("TRACEHOUND_BASE_URL", "TRACEHOUND_MODEL", "TRACEHOUND_API_KEY")
 

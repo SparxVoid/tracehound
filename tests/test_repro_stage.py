@@ -15,6 +15,7 @@ from tracehound.llm import LLMClient
 from tracehound.repro import (
     MARKER_PREFIX,
     ReproError,
+    _classify_repro,
     _marker_in_failure_lines,
     build_repro_test,
     reproduce,
@@ -221,6 +222,49 @@ def test_run_repro_test_uses_original_source(tmp_path):
     assert MARKER_PREFIX in output
     # the original file was not modified
     assert source.read_text(encoding="utf-8") == BUGGY_SOURCE
+
+
+def test_classify_repro_exit_codes():
+    """Regression: only pytest exit 0/1 are verdicts. Usage errors (4),
+    collection errors (5), interrupts (2) and internal errors (3) — or a
+    missing exit code — are tool errors, never 'unconfirmed'."""
+    marker_out = (
+        "________________ test_x ________________\n"
+        "E       AssertionError: INVARIANT VIOLATED: inv_a - desc, got 5\n"
+    )
+    assert _classify_repro(0, "", "inv_a") == ("unconfirmed", False, [])
+    assert _classify_repro(1, marker_out, "inv_a") == ("confirmed", True, [])
+    assert _classify_repro(1, "E   AttributeError: boom\n", "inv_a") == ("unconfirmed", False, [])
+    for code in (2, 3, 4, 5):
+        status, confirmed, problems = _classify_repro(code, "", "inv_a")
+        assert status == "error", code
+        assert not confirmed
+        assert str(code) in problems[0]
+    status, confirmed, problems = _classify_repro(None, "", "inv_a")
+    assert status == "error"
+    assert not confirmed
+    assert "exit code" in problems[0]
+
+
+def test_relative_workdir_confirmed(tmp_path, monkeypatch):
+    """Regression: a relative workdir used to make pytest exit 4
+    ('file or directory not found') because the test-file path resolved
+    against the child's cwd. Paths are now absolute; verdict is real."""
+    monkeypatch.chdir(tmp_path)
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    with MockLLMServer(responses=[_reply(GOOD_TEST)]) as srv:
+        result = reproduce(
+            _client(srv.base_url),
+            source,
+            TRACE,
+            INVARIANT_NAME,
+            INVARIANT_DESC,
+            workdir="relwork",  # relative on purpose
+        )
+    assert result.status == "confirmed"
+    assert result.confirmed
+    assert result.pytest_exit == 1
+    assert (tmp_path / "relwork" / "test_repro.py").is_file()
 
 
 def test_repro_error_exception_fields(tmp_path):

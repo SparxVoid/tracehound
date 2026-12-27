@@ -64,13 +64,13 @@ Init == retries = 0
 Send == retries' = IF retries < 5 THEN retries + 1 ELSE retries
 Next == Send
 Spec == Init /\\ [][Next]_retries
-Inv == retries <= 2
+success_bound == retries <= 2
 ====
 """
 
 PASSING_TLA = VIOLATING_TLA.replace("retries <= 2", "retries <= 5")
 
-CFG = "SPECIFICATION Spec\nINVARIANT Inv\n"
+CFG = "SPECIFICATION Spec\nINVARIANT success_bound\n"
 
 REPRO_TEST = (
     "import retry_counter\n"
@@ -222,3 +222,137 @@ def test_cli_missing_file(tmp_path, monkeypatch):
         _set_env(monkeypatch, srv.base_url)
         exit_code = main(["run", str(tmp_path / "nope.py"), "--runs-dir", str(tmp_path / "runs")])
     assert exit_code == 2
+
+
+# --- regression (fix 1): relative runs dir ----------------------------------
+
+
+def test_cli_relative_runs_dir(tmp_path, monkeypatch):
+    """A relative --runs-dir used to make the repro pytest exit 4
+    ('file or directory not found') because the test-file path resolved
+    against the child's cwd. Paths are now absolute; the verdict is real."""
+    monkeypatch.chdir(tmp_path)
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    responses = [
+        json.dumps(MODEL_JSON),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG}),
+        json.dumps({"test_code": REPRO_TEST}),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        # cwd is tmp_path here, so the repo-relative jar fallback cannot
+        # find the jar — pass it explicitly (as a user in another cwd would).
+        jar = Path(__file__).resolve().parents[1] / "tools" / "tla2tools.jar"
+        exit_code = main(["run", str(source), "--runs-dir", "relruns", "--jar", str(jar)])
+    assert exit_code == 0
+    run_dirs = list((tmp_path / "relruns").iterdir())
+    assert len(run_dirs) == 1
+    record = json.loads((run_dirs[0] / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["finding"]["kind"] == "confirmed"
+
+
+# --- regression (fix 3): report names the violated invariant ----------------
+
+COUNTER_SOURCE = """\
+MAX = 4
+
+
+def bump(state):
+    \"\"\"Advance the counter by one.\"\"\"
+    return state + 1
+"""
+
+TWO_INV_MODEL = {
+    "states": [
+        {"name": "counter", "description": "The counter value.",
+         "citations": [{"start_line": 5, "end_line": 6}]},
+    ],
+    "events": [
+        {"name": "bump", "description": "Advances the counter by one.",
+         "citations": [{"start_line": 5, "end_line": 6}]},
+    ],
+    "invariants": [
+        {"name": "non_negative", "description": "counter >= 0",
+         "citations": [{"start_line": 6, "end_line": 6}]},
+        {"name": "upper_bound", "description": "counter <= 2",
+         "citations": [{"start_line": 6, "end_line": 6}]},
+    ],
+    "notes": "",
+}
+
+TWO_INV_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Step == x' = IF x < 3 THEN x + 1 ELSE x
+Spec == Init /\\ [][Step]_x
+non_negative == x >= 0
+upper_bound == x <= 2
+====
+"""
+
+TWO_INV_CFG = "SPECIFICATION Spec\nINVARIANT non_negative\nINVARIANT upper_bound\n"
+
+REPRO_TWO_INV = (
+    "import counter\n"
+    "\n"
+    "\n"
+    "def test_repro_upper_bound():\n"
+    "    x = 0\n"
+    "    for _ in range(4):\n"
+    "        x = counter.bump(x)\n"
+    "    if not x <= 2:\n"
+    "        raise AssertionError(\n"
+    '            f"INVARIANT VIOLATED: upper_bound - counter <= 2, got {x}"\n'
+    "        )\n"
+)
+
+
+def test_report_names_violated_invariant(tmp_path, monkeypatch):
+    """With two named invariants and only the second violated, the report's
+    verdict must name 'upper_bound' — not a combined 'Inv', and not the
+    invariant that held."""
+    source = tmp_path / "counter.py"
+    source.write_text(COUNTER_SOURCE, encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(TWO_INV_MODEL),
+        json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG}),
+        json.dumps({"test_code": REPRO_TWO_INV}),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = next(runs_dir.iterdir())
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["finding"]["kind"] == "confirmed"
+    assert record["finding"]["invariant"] == "upper_bound"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    verdict = report.split("## Verdict")[1].split("## Model")[0]
+    assert "upper_bound" in verdict
+    assert "non_negative" not in verdict
+
+
+# --- regression (fix 4): LLM timeouts reported cleanly -----------------------
+
+
+def test_llm_timeout_reported_cleanly(tmp_path, monkeypatch, capsys):
+    """An LLM timeout must surface as a clean error in the report and CLI
+    output — never a raw traceback — and exit 1 (stage failed)."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    # three attempts (default max_retries=2), each timing out on the sleep
+    with MockLLMServer(responses=["__sleep__:2"] * 3) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        monkeypatch.setenv("TRACEHOUND_LLM_TIMEOUT", "0.3")
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 1
+    run_dir = next(runs_dir.iterdir())
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "timed out" in report
+    assert "Traceback" not in report
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out

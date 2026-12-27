@@ -153,6 +153,30 @@ def _marker_in_failure_lines(output: str, marker_name: str) -> bool:
     return any(line.lstrip().startswith("E") and needle in line for line in output.splitlines())
 
 
+def _classify_repro(
+    pytest_exit: int | None, output: str, invariant_name: str
+) -> tuple[str, bool, list[str]]:
+    """Apply the confirmation rule to a pytest run.
+
+    pytest exit codes: 0 = all tests passed, 1 = tests failed, 2 = interrupted,
+    3 = internal error, 4 = usage error (e.g. file/dir not found), 5 = no
+    tests collected. Only 0 and 1 are verdicts; anything else (or no exit
+    code at all, e.g. a timeout) is a tool error and must NOT be reported as
+    "unconfirmed" — the run simply produced no verdict.
+    """
+    if pytest_exit == 0:
+        return "unconfirmed", False, []
+    if pytest_exit == 1:
+        if _marker_in_failure_lines(output, invariant_name):
+            return "confirmed", True, []
+        return "unconfirmed", False, []
+    if pytest_exit is None:
+        detail = "pytest did not return an exit code (timeout or crash)"
+    else:
+        detail = f"pytest tool error (exit code {pytest_exit})"
+    return "error", False, [f"{detail}; the run produced no confirmation verdict"]
+
+
 def build_repro_test(
     client: LLMClient,
     source_path: str | Path,
@@ -220,14 +244,21 @@ def run_repro_test(
     workdir: str | Path,
     timeout: float = DEFAULT_REPRO_TIMEOUT_S,
 ) -> tuple[int | None, str, float]:
-    """Execute the generated test against the original source. Returns (exit, output, duration)."""
-    workdir = Path(workdir)
+    """Execute the generated test against the original source. Returns (exit, output, duration).
+
+    All paths are resolved to absolute before the subprocess starts: the
+    child runs with cwd=workdir, so a relative test-file path would resolve
+    against the child's cwd and pytest would exit 4 ("file or directory not
+    found") whenever the caller passed a relative runs dir.
+    """
+    workdir = Path(workdir).resolve()
+    source_path = Path(source_path).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     test_file = workdir / "test_repro.py"
     test_file.write_text(test_code, encoding="utf-8")
     env = dict(os.environ)
     existing = env.get("PYTHONPATH")
-    source_dir = str(Path(source_path).resolve().parent)
+    source_dir = str(source_path.parent)
     env["PYTHONPATH"] = source_dir + (os.pathsep + existing if existing else "")
     start = time.monotonic()
     try:
@@ -293,12 +324,7 @@ def reproduce(
     pytest_exit, output, duration = run_repro_test(
         test_code, source_path, workdir=workdir, timeout=timeout
     )
-    if pytest_exit is not None and pytest_exit != 0 and _marker_in_failure_lines(output, invariant_name):
-        status, confirmed = "confirmed", True
-    elif pytest_exit == 0:
-        status, confirmed = "unconfirmed", False
-    else:
-        status, confirmed = "unconfirmed", False
+    status, confirmed, problems = _classify_repro(pytest_exit, output, invariant_name)
     return ReproResult(
         test_code=test_code,
         marker=marker,
@@ -307,5 +333,6 @@ def reproduce(
         confirmed=confirmed,
         status=status,
         attempts=attempts_used,
+        problems=problems,
         duration_s=time.monotonic() - start,
     )

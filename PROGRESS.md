@@ -6,9 +6,10 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
-Current status (2026-12-27 02:05): milestones 1–7 implemented; 75/75 tests
-green; the demo runs end to end with real TLC + real pytest. The only open
-item is the **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
+Current status (2026-12-27 10:20): milestones 1–7 implemented plus four
+post-review fixes (André, 2026-12-27 morning); 85/85 tests green; the demo
+runs end to end with real TLC + real pytest. The only open item is the
+**live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
 (André's choice, asked 01:17), so the LLM stages are verified against the
 in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
 
@@ -342,6 +343,88 @@ run dir: ...\20261227-020136-a793ed   (input.py, model.json, spec/, repro/, pipe
 end-to-end run above uses the mock LLM; the live run against
 `Qwen4-35B-A3B` is the one remaining verification, executable the moment the
 vars are set: `tracehound run examples/retry_ack.py`.
+
+---
+
+## Post-review fixes (André, 2026-12-27 ~10:05–10:20) — all four verified
+
+Four issues reported after the night shift; each fixed on `night/1` with a
+regression test and a real verification run.
+
+### 1. Repro stage: pytest exit 4 with a relative runs dir — fixed
+
+Root cause: `run_repro_test` passed the test-file path **relative** while
+running pytest with `cwd=workdir` — the child resolved the path against its
+own cwd and pytest exited 4 ("file or directory not found"); the old
+classification then mislabelled the tool error as "unconfirmed".
+Fix: all paths resolved to absolute before the subprocess starts; new
+`_classify_repro()` — only pytest exit 0 (pass) and 1 (tests failed) are
+verdicts; 2/3/4/5 or a missing exit code (timeout/crash) is a tool error
+(`status="error"` with the exit code in the problems), never "unconfirmed".
+Regression tests: `test_classify_repro_exit_codes` (0/1+marker/1-no-marker/
+2/3/4/5/None), `test_relative_workdir_confirmed` (relative workdir through
+`reproduce()`), `test_cli_relative_runs_dir` (CLI with relative
+`--runs-dir`). Real run: CLI from a foreign cwd with `--runs-dir relruns`
+→ exit 0, verdict **confirmed** (was: exit 4 mislabelled unconfirmed).
+
+### 2. Trace parser: empty variables column — fixed
+
+Root cause: TLC prints multi-variable states with a leading `/\` conjunction
+marker (`/\ buffer = <<1>>`); `_VAR_RE` (`^(\w+) = `) only matched
+single-variable output, so every variable of a multi-variable state was
+dropped. Fix: strip the `/\` prefix before matching (raw lines preserved).
+Regression tests: parser test against a newly recorded real-TLC fixture
+(`tests/fixtures/tlc_output/multivar_violation.txt`, MultiToy two-variable
+spec) and a real-TLC integration test (`test_multivariable_violation_real_tlc`).
+Real run: the demo report's trace table now shows every value, e.g.
+`| 3 | ... | buffer = <<1, 1>>, retries = 2, acked = {} |` — the duplicate
+buffer entry is visible in the trace.
+
+### 3. Combined "Inv" hid which invariant failed — fixed
+
+Root cause: the spec prompt required one conjoined `Inv` operator, so TLC's
+violation could only name "Inv". Fix: prompt now requires **one named
+operator per modeled invariant** (sanitized identifier, used consistently in
+tla and cfg); structural validation rejects conflation and feeds the missing
+operator names back; `_pick_repro_invariant` matches TLC's violated-invariant
+name against the modeled invariants so the report uses the human-facing name.
+Regression tests: `test_violated_invariant_is_named` (two invariants, second
+violated → `tlc_invariant == "upper_bound"`),
+`test_combined_invariant_rejected_with_feedback`,
+`test_report_names_violated_invariant` (pipeline: verdict names the violated
+invariant, not the one that held). Real run: demo report verdict now reads
+"The invariant `acked_not_pending` is violated ...".
+
+### 4. LLM timeout: 120 s default too low; timeouts leaked tracebacks — fixed
+
+Root cause: `urlopen` timeouts raise `TimeoutError`, which is **not** a
+`URLError` — it escaped `chat()` uncaught (raw traceback). Fix: default
+raised 120 → **1800 s** (`TRACEHOUND_LLM_TIMEOUT` still overrides);
+`TimeoutError` (retried, then clean `LLMError` naming the timeout) and bare
+`OSError` transport failures are handled explicitly, both raised
+`from None` (no traceback). Mock server gained `__sleep__:N` script entries
+for real timeout tests. Regression tests: `test_timeout_raises_clean_llm_error`
+(real socket timeout against a sleeping mock → clean LLMError),
+`test_llm_timeout_reported_cleanly` (CLI: exit 1, report and stderr contain
+the timeout message, no "Traceback" anywhere), config default assertion
+updated 120 → 1800.
+
+### Suite + real-run evidence
+
+```
+$ .venv/Scripts/python.exe -m pytest tests/
+======================== 85 passed in 66.82s ========================
+$ # real CLI run, foreign cwd, relative runs dir, mock LLM, real TLC+pytest:
+[fix 1] cli exit code with RELATIVE runs dir: 0
+[fix 1] finding: confirmed / invariant acked_not_pending
+[fix 3] tlc_invariant: 'acked_not_pending' (was bare 'Inv')
+[fix 2] trace states: 4; last state vars: {'buffer': '<<1>>', 'retries': '2', 'acked': '{1}'}
+[fix 4] DEFAULT_LLM_TIMEOUT_S = 1800.0
+ALL VERIFICATION CHECKS PASSED
+```
+
+`examples/retry_ack/sample-report.md` regenerated from that real run
+(provenance noted in the file). 10 new regression tests (75 → 85).
 
 ---
 
