@@ -242,5 +242,48 @@ real pytest runs, not simulated.
 
 ---
 
+## Milestone 6 — CLI: `tracehound run <path>` -> runs/<id>/report.md — verified, 2026-12-27 02:35
+
+### What was built
+
+- `src/tracehound/pipeline.py`: `run_pipeline()` orchestrates model -> spec
+  -> repro, persists every intermediate under `runs/<id>/` (`input.py` copy,
+  `model.json`, `spec/Model.tla|.cfg|spec.json`, `repro/test_repro.py|
+  repro.json|pytest_output.txt`, `pipeline.json`). Stage failures are
+  recorded, not raised: a report is always producible. `pipeline.json`
+  contains no secrets (base URL/model names only, never the key).
+- `src/tracehound/report.py`: `render_report()` — verdict first (CONFIRMED /
+  UNCONFIRMED / NO VIOLATION FOUND / ERROR), then model tables with line
+  citations, spec source + TLC result + counterexample trace table,
+  reproduction test + pytest tail + the confirmation rule stated verbatim,
+  stage status table, honesty footer.
+- `src/tracehound/cli.py` + `__main__.py`: `tracehound run <path>` with
+  `--runs-dir/--module-name/--java/--jar`; exit codes 0 = completed,
+  1 = pipeline stage failed (report still written), 2 = usage/config error.
+  Console script registered in pyproject; verified live:
+  `.venv/Scripts/tracehound.exe --help` prints usage (exit 0).
+- `tests/test_pipeline_cli.py` (7 tests): full confirmed run (artifact
+  layout + report content + pipeline.json verdict), model-stage failure and
+  spec-stage failure still write report.md (exit 1), no-violation run (repro
+  skipped, finding "none"), unconfirmed run on fixed code, missing env
+  (exit 2), missing file (exit 2). TLC and pytest are real in these tests.
+
+### Test evidence
+
+```
+$ .venv/Scripts/tracehound.exe --help
+usage: tracehound [-h] {run} ...
+...
+$ .venv/Scripts/python.exe -m pytest tests/test_pipeline_cli.py
+============================== 7 passed in 4.47s ===============================
+$ .venv/Scripts/python.exe -m pytest tests/
+============================= 69 passed in 37.91s ==============================
+```
+
+69/69.
+
+---
+
+
 
 
