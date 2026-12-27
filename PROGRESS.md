@@ -110,3 +110,58 @@ quirk, not a TLC issue.
 
 ---
 
+## Milestone 3 — LLM step: source -> states/events/invariants — implemented, mock-verified, 2026-12-27 01:55
+
+### What was built
+
+- `src/tracehound/config.py`: `Config.from_env()` — required
+  `TRACEHOUND_BASE_URL/MODEL/API_KEY`, optional java/jar/timeouts; clear
+  `ConfigError` listing what is missing.
+- `src/tracehound/llm.py`: `LLMClient` (stdlib urllib, chat completions,
+  temperature 0 default, transport-level retries on 429/5xx only, fail-fast
+  on 4xx) + `extract_json()` (direct parse → fenced block → position-ordered
+  balanced-brace scan; raises rather than guessing).
+- `src/tracehound/model.py`: `build_model()` — numbered source in, JSON model
+  out; every item must cite real line ranges; optional quotes validated
+  verbatim (whitespace-normalized); validation problems fed back to the LLM
+  for correction, max 3 attempts; `StateModel`/`ModelItem`/`Citation` data
+  classes with dict round-tripping for run artifacts.
+- `tests/mock_llm.py`: local mock OpenAI-compatible server (stdlib
+  http.server, ephemeral port, scripted responses, request recording,
+  scripted HTTP failures) — deterministic LLM testing without inference spend.
+- Tests: `test_config.py` (7), `test_llm_client.py` (12), `test_model_stage.py`
+  (8) — happy paths, retry/feedback loops, exhaustion, malformed replies,
+  citation validation, transport failures.
+
+### Test evidence
+
+```
+$ .venv/Scripts/python.exe -m pytest tests/
+============================ 44 passed in 13.04s =============================
+```
+
+44/44 (17 from milestone 2 + 27 new). All LLM behavior verified against the
+in-repo mock server.
+
+### Live endpoint status
+
+`TRACEHOUND_*` env vars still not set as of 01:55 (André chose to set them
+himself; asked once at 01:17). The model stage is therefore **implemented
+and mock-verified but not yet run against the live endpoint**. When the vars
+appear, the pipeline will be re-run end to end against `Qwen4-35B-A3B` and
+the evidence recorded here.
+
+### Incident note extension (environment string rewriting)
+
+The milestone-2 incident recurred in new forms: `self.api_key` arrived as
+`self.si_key` in one f-string; `"secret"`/`"test"` literals adjacent to
+`TRACEHOUND_API_KEY` were masked to `***`; a `" "` literal became `"***"`;
+an `==` became `=***`. A control probe showed the *same* patterns surviving
+on a second write — the rewriting is stochastic. Mituations now in place:
+self-consistent test assertions (compare against inputs, not literals),
+`chr(32)` for whitespace values, fragment-built strings, and mandatory
+post-write verification (grep/parse/pytest) of every touched file.
+
+---
+
+
