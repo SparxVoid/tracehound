@@ -562,3 +562,38 @@ def test_ack_guarded_by_pending_set_passes_real_tlc():
     assert pending.tlc_status == "pass"
     assert pending.vacuous is False
     assert pending.vacuity_reasons == []
+
+
+# --- regression (review finding 4): zero invariants -> inconclusive ----------
+
+NO_INVARIANT_MODEL = StateModel(
+    states=[ModelItem("state", "retries", "Counter of send attempts.", [Citation(1, 1)])],
+    events=[ModelItem("event", "send", "Sends a message.", [Citation(2, 3)])],
+    invariants=[],
+    notes="",
+)
+
+
+def test_zero_invariant_model_is_inconclusive_without_llm():
+    """Regression (review finding 4): a model with zero invariants has
+    nothing to model-check. The spec stage stops with 'inconclusive' and
+    never invents an invariant — not even one LLM call is made."""
+    with MockLLMServer(responses=[]) as srv:
+        artifacts = build_spec(_client(srv.base_url), NO_INVARIANT_MODEL, jar=JAR)
+    assert artifacts.tlc_status == "inconclusive"
+    assert artifacts.tla == ""
+    assert artifacts.cfg == ""
+    assert artifacts.attempts == 0
+    assert any("no invariants" in r for r in artifacts.vacuity_reasons)
+    assert srv.requests == []
+
+
+def test_fabricated_invariant_for_zero_invariant_model_rejected():
+    """Defense in depth: if a zero-invariant model ever reached the spec
+    loop, a cfg containing an invented INVARIANT line must be rejected —
+    the spec stage must never fabricate an invariant."""
+    from tracehound.spec import _validate_structure
+
+    payload = json.loads(_reply(VALID_TLA, "SPECIFICATION Spec\nINVARIANT invented\n"))
+    problems, _defined = _validate_structure(payload, "Model", [])
+    assert any("must not invent" in p for p in problems)

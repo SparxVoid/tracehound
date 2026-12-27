@@ -68,7 +68,9 @@ runs with coverage statistics, and every action must be able to fire and
 change state and every variable must change somewhere. A vacuous check is
 reported as **inconclusive** — never as "no violation" — and the reason is
 fed back to the modeler. Invariants quantifying over an always-empty set
-fail validation. The spec stage lists the **environment assumptions**
+fail validation. A model with **zero invariants** stops with
+**inconclusive**: the spec stage never invents an invariant to have
+something to check. The spec stage lists the **environment assumptions**
 (explicit preconditions on acks, replies, timeouts) next to each
 counterexample trace, and logically identical invariants are merged before
 modeling, so one property is never reported twice.

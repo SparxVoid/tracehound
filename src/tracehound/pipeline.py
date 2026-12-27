@@ -344,15 +344,22 @@ def run_pipeline(
             })
     if not violations:
         if artifacts.tlc_status == "inconclusive":
-            # Vacuity blocked a valid verdict: report inconclusive, never
-            # "no violation".
+            # No valid verdict could be produced (vacuity, zero invariants,
+            # ...): report inconclusive, never "no violation".
+            if artifacts.vacuous:
+                description = (
+                    "The model check was inconclusive: TLC did not complete a "
+                    "non-vacuous check, so no verdict on the invariants is valid."
+                )
+            else:
+                description = (
+                    "The model check was inconclusive: no valid verdict on the "
+                    "invariants could be produced — this is never 'no violation'."
+                )
             findings = [{
                 "kind": "inconclusive",
                 "invariant": None,
-                "description": (
-                    "The model check was inconclusive: TLC did not complete a "
-                    "non-vacuous check, so no verdict on the invariants is valid."
-                ),
+                "description": description,
                 "vacuity_reasons": artifacts.vacuity_reasons,
             }]
         else:

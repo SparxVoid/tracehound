@@ -221,6 +221,34 @@ def test_no_violation_run(tmp_path, monkeypatch):
     assert not (run_dir / "repro").exists()
 
 
+def test_zero_invariant_run_is_inconclusive(tmp_path, monkeypatch):
+    """Regression (review finding 4): a model with zero invariants stops the
+    run with INCONCLUSIVE — the spec stage never invents an invariant (no
+    LLM call beyond the model stage), and no verdict is ever produced."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    no_inv_model = dict(MODEL_JSON, invariants=[])
+    responses = [json.dumps(no_inv_model)]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = _run_dir(runs_dir)
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["finding"]["kind"] == "inconclusive"
+    assert record["stages"]["spec"]["tlc_status"] == "inconclusive"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "INCONCLUSIVE" in report
+    assert "NO VIOLATION FOUND" not in report
+    # the spec stage never called the LLM: no invariant was fabricated
+    calls = [
+        json.loads(line)
+        for line in (run_dir / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert {c["purpose"] for c in calls} == {"model"}
+
+
 def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
     source = _write_source(tmp_path, FIXED_SOURCE)
     runs_dir = tmp_path / "runs"

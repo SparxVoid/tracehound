@@ -148,21 +148,25 @@ def _spec_section(record: RunRecord) -> str:
         lines.append("")
     vacuity_reasons = getattr(artifacts, "vacuity_reasons", None) or []
     if vacuity_reasons:
-        lines.append("**Vacuity — the check is inconclusive, not a verdict:**")
+        if getattr(artifacts, "vacuous", False):
+            lines.append("**Vacuity — the check is inconclusive, not a verdict:**")
+        else:
+            lines.append("**Inconclusive — the check produced no verdict:**")
         lines.append("")
         for reason in vacuity_reasons:
             lines.append(f"- {reason}")
         lines.append("")
-    lines.append("```tla")
-    lines.append(artifacts.tla.rstrip())
-    lines.append("```")
-    lines.append("")
-    lines.append("TLC config:")
-    lines.append("")
-    lines.append("```")
-    lines.append(artifacts.cfg.rstrip())
-    lines.append("```")
-    lines.append("")
+    if artifacts.tla.strip() or artifacts.cfg.strip():
+        lines.append("```tla")
+        lines.append(artifacts.tla.rstrip())
+        lines.append("```")
+        lines.append("")
+        lines.append("TLC config:")
+        lines.append("")
+        lines.append("```")
+        lines.append(artifacts.cfg.rstrip())
+        lines.append("```")
+        lines.append("")
     if artifacts.tlc_trace:
         lines.append("### Counterexample trace")
         lines.append("")

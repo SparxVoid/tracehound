@@ -256,8 +256,15 @@ def _validate_invariants(tla: str, cfg_lines: list[str], invariant_names: list[s
         for name in defined:
             if f"INVARIANT {name}" not in cfg_lines:
                 problems.append(f"cfg must contain the line 'INVARIANT {name}' for invariant '{name}'")
-    elif not invariant_names and cfg_lines and not any(ln.startswith("INVARIANT ") for ln in cfg_lines):
-        problems.append("cfg must contain at least one 'INVARIANT <name>' line")
+    elif not invariant_names and any(ln.startswith("INVARIANT ") for ln in cfg_lines):
+        # Review finding 4: a model with zero invariants must not get an
+        # invented invariant pushed into the cfg — the spec stage never
+        # fabricates one. (build_spec stops earlier for such models; this
+        # is defense in depth.)
+        problems.append(
+            "the model has no invariants — the spec must not invent one: "
+            "remove the 'INVARIANT <name>' line(s) from the cfg"
+        )
     return problems, defined
 
 
@@ -434,7 +441,23 @@ def build_spec(
     vacuity reasons. Raises ``SpecValidationError`` after ``max_attempts``
     failed attempts — except when the only obstacle was vacuity, in which
     case the artifacts report ``inconclusive`` (never "no violation").
+
+    A model with zero invariants stops immediately with ``inconclusive``
+    (review finding 4): there is nothing to model-check, and the spec
+    stage never invents an invariant to have something to check.
     """
+    if not model.invariants:
+        return SpecArtifacts(
+            module_name=module_name,
+            tla="",
+            cfg="",
+            attempts=0,
+            tlc_status="inconclusive",
+            vacuity_reasons=[
+                "the state model has no invariants — there is nothing to "
+                "model-check; the spec stage never invents an invariant"
+            ],
+        )
     # NOTE: .replace() instead of .format() — the system template contains a
     # literal JSON example with braces that .format() would try to parse.
     system = SYSTEM_PROMPT_TEMPLATE.replace("{header}", MODULE_TEMPLATE.format(name=module_name))
