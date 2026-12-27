@@ -98,6 +98,13 @@ Hard rules:
   a message that was sent and not yet acked; a timeout only after the
   modeled waiting condition). List every such precondition in the
   "assumptions" array — the report prints them next to each trace.
+- Statements about what callers or the environment do (preconditions such as
+  "X is only called with Y", timing allowances such as "acks may be delayed
+  arbitrarily", external behavior) are assumptions, not requirements the
+  implementation must guarantee. Use them as action guards — they constrain
+  when the affected action may fire — and list them in the "assumptions"
+  array; never check them as invariants. An invariant states a property the
+  code must guarantee, never a property the caller or environment promises.
 - Value flow between methods: when one action returns a value that another
   action accepts (e.g. send() returns a message id that ack(id) consumes),
   model the pending values explicitly as a set (e.g. Pending). The

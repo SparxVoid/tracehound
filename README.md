@@ -79,6 +79,17 @@ values are modeled as an explicit set — the accepting action only fires
 with values actually returned earlier and still pending, and a stale or
 delayed value stays pending until consumed.
 
+Analyzed modules should state their **caller contract** in the docstring (or
+requirements file): what callers and the environment guarantee —
+preconditions ("X is only called with Y"), timing allowances ("acks may be
+delayed arbitrarily"), external behavior. Tracehound treats those statements
+as **assumptions**: they become action guards (and entries in the report's
+assumptions list), never invariants to check — an invariant states a
+property the code must guarantee, not a property the caller promises.
+Without a stated contract, the modeler has to guess environment behavior.
+See EVAL.md for an evaluation in which a module needed an added caller
+contract.
+
 ## Scope
 
 - **In scope (v1):** Python modules with explicit state — small to medium

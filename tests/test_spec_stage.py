@@ -466,6 +466,18 @@ def test_prompt_contains_value_flow_pending_rule():
     assert "stays" in system and "pending until consumed" in system
 
 
+def test_prompt_treats_caller_environment_statements_as_guards_not_invariants():
+    """Statements about what callers or the environment do (preconditions,
+    "may be delayed") are assumptions: action guards and the assumptions
+    list — never invariants to check."""
+    with MockLLMServer(responses=[_reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "assumptions, not requirements" in system
+    assert "action guards" in system
+    assert "never check them as invariants" in system
+
+
 PENDING_MODEL = StateModel(
     states=[ModelItem("state", "pending", "Messages sent but not yet acknowledged.", [Citation(1, 1)])],
     events=[

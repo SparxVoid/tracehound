@@ -282,3 +282,14 @@ def test_single_invariant_no_merge_call():
         model = build_model(_client(srv.base_url), SAMPLE, "sample.py")
     assert len(srv.requests) == 1
     assert model.merged == {}
+
+
+def test_prompt_treats_caller_environment_statements_as_assumptions():
+    """Statements about what callers or the environment do (preconditions,
+    "may be delayed") are assumptions — described in events/notes, never
+    stated as invariants (model prompt rule)."""
+    with MockLLMServer(responses=[json.dumps(_valid_model())]) as srv:
+        build_model(_client(srv.base_url), SAMPLE, "sample.py")
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "assumptions, not requirements" in system
+    assert "Never state them as invariants" in system

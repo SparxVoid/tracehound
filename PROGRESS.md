@@ -6,13 +6,14 @@ recorded at the time it ran. Timestamps are Europe/Oslo.
 Status vocabulary: **verified** (ran it, evidence below), **implemented but
 untested**, **partial**, **blocked**, **failed**, **awaiting André**.
 
-Current status (2026-12-27 16:45): milestones 1–7 implemented, four
+Current status (2026-12-27 17:15): milestones 1–7 implemented, four
 post-review fixes (André, 2026-12-27 morning), the precision fix
 (grounded invariants, observations, per-invariant TLC runs, completed-op
 guards — André, 2026-12-27 midday), the vacuity/pitfalls/assumptions/merge
-fix (André, 2026-12-27 early afternoon), and the value-flow + LLM-discipline
-fix (André, 2026-12-27 afternoon); 121/121 tests green; the demo runs end
-to end with real TLC + real pytest. The only open item is the
+fix (André, 2026-12-27 early afternoon), the value-flow + LLM-discipline
+fix (André, 2026-12-27 afternoon), and the caller-contract/assumptions rule
++ EVAL.md (André, 2026-12-27 late afternoon); 123/123 tests green; the demo
+runs end to end with real TLC + real pytest. The only open item is the
 **live LLM endpoint**: `TRACEHOUND_*` env vars are still unset
 (André's choice, asked 01:17), so the LLM stages are verified against the
 in-repo mock server, not against `Qwen4-35B-A3B`. See MORNING.md.
@@ -718,6 +719,57 @@ pass, non-vacuous). The `\setminus` parse error is real TLC output
 
 README updated (value-flow paragraph, config table additions, LLM-discipline
 rules bullet).
+
+---
+
+## Caller-contract assumptions rule + EVAL.md (André, 2026-12-27 ~16:50–17:15) — verified, 123/123 tests
+
+Instruction: statements about what callers or the environment do
+(preconditions, "may be delayed") are assumptions — use them as action
+guards, never as invariants to check. Document in README that docstrings
+should state the caller contract. In EVAL.md, note that mod_d needed an
+added caller contract. Do not tune anything further against eval/set1.
+
+### Implementation
+
+- **Model prompt + spec prompt** now carry the rule: statements about caller
+  /environment behavior (preconditions like "X is only called with Y",
+  timing allowances like "acks may be delayed arbitrarily", external
+  behavior) are assumptions — in the model stage they belong in event
+  descriptions/notes, never as invariants; in the spec stage they become
+  action guards (constraining when the affected action may fire) and entries
+  in the assumptions list, never checked invariants. An invariant states a
+  property the code must guarantee, not a property the caller promises.
+- **README**: analyzed modules should state their caller contract in the
+  docstring/requirements file; tracehound treats those statements as
+  assumptions (guards + report assumptions list), never invariants.
+- **EVAL.md** (new): evaluation log for eval set 1 (`C:\dev\exam`,
+  mod_a–mod_f), three rounds of André's live runs (run IDs + findings from
+  `exam-run2.log`/`exam-run3.log` and `runs/*/pipeline.json`), the mod_d
+  caller-contract note (bare mod_d did not state the caller guarantees about
+  `on_ack` provenance/timing; the contract was added — `mod_d_req.txt` /
+  `req/mod_d.py` docstring; in run 20261227-165759-e5b9c6 one contract
+  statement was checked as an invariant, `arbitrary_ack_delay_tolerated` —
+  the anti-pattern the rule forbids), and the standing instruction: do not
+  tune anything further against eval/set1.
+
+### Regression tests (2 new, 121 → 123, all green)
+
+- `tests/test_model_stage.py` (+1): model prompt carries the
+  caller/environment-assumptions rule.
+- `tests/test_spec_stage.py` (+1): spec prompt carries the rule (guards +
+  assumptions list, never invariants).
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+123 passed in 98.42s (01:38)
+```
+
+The rule is general (prompt text only) — nothing was tuned against
+eval/set1; the eval evidence was read from the existing run artifacts and
+logs to write the EVAL.md note.
 
 ---
 

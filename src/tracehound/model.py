@@ -52,6 +52,11 @@ Rules:
 - Do not model the same property twice: if two requirements state the same
   property (even in different words), merge them into ONE invariant that
   cites both requirement lines.
+- Statements about what callers or the environment do — preconditions
+  ("X is only called with Y"), timing allowances ("acks may be delayed
+  arbitrarily"), external behavior — are assumptions, not requirements the
+  code guarantees. Never state them as invariants; describe them in the
+  affected event's description or in "notes" instead.
 - Do not invent behavior that is not in the code. If something is ambiguous,
   cite what you see and mention the ambiguity in "notes".
 - Keep descriptions to one or two sentences.
