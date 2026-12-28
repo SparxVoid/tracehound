@@ -25,3 +25,7 @@ tools/smoke/*
 .env.*
 exam-run*.log
 examples/target_a.py
+
+# Generated eval summaries (one per evaluated directory)
+eval/*/summary.md
+eval/*/summary.html

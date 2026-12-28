@@ -19,9 +19,9 @@ Classification of one run (expected x pipeline finding kind):
   can judge; every other kind -> **miss** (an observation is not grounded —
   per eval/expected.md an honest run may end in observations, but only a
   confirmed finding counts as a hit, and this eval is deliberately strict).
-- expected ``correct``: a clean ``none`` -> **correct**; any run raising a
-  bug signal (``confirmed``, ``unconfirmed`` after a TLC violation, or an
-  ``observation``) -> **false alarm**.
+- expected ``correct``: a clean ``none`` -> **correct**; ``confirmed`` ->
+  **false alarm**; ``unconfirmed`` or ``observation`` -> **unconfirmed
+  signal** — never counted as correct.
 - no expected.json entry for the module -> listed, **no expectation**,
   never classified.
 
@@ -33,12 +33,20 @@ Robustness and durability:
 - Results are written as they arrive: summary.md + summary.html are
   re-rendered after every run (and every reused run), so an interrupted eval
   still has a live, partial summary.
+- Every run gets its report pages (report.md + report.html) and the runs
+  index is regenerated — the shared ``runreports.write_run_reports`` used
+  by ``tracehound run`` too — so every summary link resolves.
 - ``--repeat N`` runs each module N times; the summary shows disagreement
   between runs (different verdict kinds).
-- ``--resume`` skips finished runs: a run directory whose ``eval_meta.json``
-  matches the current commit, model and module content (sha256) is reused
-  instead of re-run. The meta file is written by this module only, so plain
-  ``run`` directories are never picked up.
+- ``--resume`` skips finished runs: a run directory is reused only when it
+  succeeded (empty pipeline error, finding kind other than error/unknown —
+  a genuine inconclusive verdict IS reusable) and its ``eval_meta.json``
+  matches the current commit, model and module content (sha256). The commit
+  resolves from the tracehound source location, never the cwd; an unknown
+  commit or modified tracked files under ``src/`` is recorded and blocks
+  reuse (the code that produced earlier runs may differ). The meta file is
+  written by this module only, so plain ``run`` directories are never
+  picked up.
 """
 
 from __future__ import annotations
@@ -52,7 +60,8 @@ from pathlib import Path
 
 from .config import Config
 from .html_report import _CSS, _esc
-from .pipeline import run_pipeline
+from .pipeline import RunRecord, run_pipeline
+from .runreports import write_run_reports
 
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
 
@@ -60,6 +69,7 @@ _CLASS_ORDER = (
     "hit (candidate)",
     "miss",
     "false alarm",
+    "unconfirmed signal",
     "correct",
     "inconclusive",
     "no expectation",
@@ -70,10 +80,11 @@ Classification (per run; totals count every run). On a **buggy** module a
 confirmed finding is only a **candidate hit** — its check expression and the
 executed steps are shown next to it so a human can judge; every other outcome
 is a miss (an observation is not grounded — never a hit). On a **correct**
-module a clean `none` is correct; a run raising a bug signal (confirmed,
-unconfirmed after a TLC violation, or an observation) is a false alarm. A run
-that is inconclusive or errored is **never counted as correct**. Modules
-without an expected.json entry are listed but not classified."""
+module a clean `none` is correct; a confirmed finding is a **false alarm**;
+an unconfirmed or observation run is an **unconfirmed signal** — never
+counted as correct. A run that is inconclusive or errored is **never counted
+as correct**. Modules without an expected.json entry are listed but not
+classified."""
 
 
 class EvalError(Exception):
@@ -88,20 +99,38 @@ def _module_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _git_commit() -> str:
-    """The tracehound checkout's short commit (cwd-based), 'unknown' when
-    git is unavailable — resume then only matches other 'unknown' runs."""
+# The tracehound source location: src/tracehound/evalcmd.py -> repo root.
+# The commit is resolved from HERE, never from the cwd (review finding 5).
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _git_output(args: list[str]) -> str:
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=Path.cwd(),
+            ["git", *args],
+            cwd=_REPO_ROOT,
             capture_output=True,
             text=True,
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return "unknown"
-    return (proc.stdout.strip() if proc.returncode == 0 else "") or "unknown"
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _resolve_commit() -> tuple[str, bool]:
+    """(short commit, src/ dirty) for the tracehound checkout.
+
+    An unknown commit, or modified tracked files under ``src/``, means the
+    code that produced earlier runs may differ: the caller records it and
+    must not reuse runs."""
+    sha = _git_output(["rev-parse", "--short", "HEAD"])
+    dirty = bool(
+        _git_output(
+            ["status", "--porcelain", "--untracked-files=no", "--", "src/"]
+        )
+    )
+    return sha or "unknown", dirty
 
 
 def _discover_modules(eval_dir: Path) -> list[Path]:
@@ -147,8 +176,12 @@ def _classify(expected: str | None, kind: str) -> tuple[str, bool]:
     if expected == "correct":
         if kind == "none":
             return "correct", False
-        if kind in ("confirmed", "unconfirmed", "observation"):
+        if kind == "confirmed":
             return "false alarm", False
+        if kind in ("unconfirmed", "observation"):
+            # A bug signal the pipeline itself did not stand behind — its
+            # own class, never counted as correct (review finding 3).
+            return "unconfirmed signal", False
     return "no expectation", False
 
 
@@ -197,11 +230,56 @@ def _write_eval_meta(
     )
 
 
+def _result_is_reusable(result: dict) -> bool:
+    """A result may be recorded for resume only when the run succeeded:
+    empty pipeline error and a genuine verdict kind (error/unknown kinds
+    are failed runs; a genuine inconclusive verdict IS reusable)."""
+    return not result["error"] and result["kind"] not in ("error", "unknown")
+
+
+def _run_is_reusable(data: dict) -> bool:
+    """The pipeline.json twin of _result_is_reusable (resume lookup)."""
+    if data.get("error"):
+        return False
+    finding = data.get("finding") or {}
+    return str(finding.get("kind", "unknown")) not in ("error", "unknown")
+
+
+def _ensure_run_reports(run_dir: Path, runs_dir: Path) -> None:
+    """A reused run must still have its report pages — the summary links
+    them. Runs created before the eval wrote reports get them rebuilt from
+    pipeline.json (sections the record does not persist render as
+    'not produced')."""
+    if (run_dir / "report.md").is_file() and (
+        run_dir / "report.html"
+    ).is_file():
+        return
+    try:
+        data = json.loads(
+            (run_dir / "pipeline.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return  # no record to rebuild from; leave as is
+    record = RunRecord(
+        run_id=data.get("run_id") or run_dir.name,
+        source_path=data.get("source_path") or "",
+        run_dir=run_dir,
+        started_at=data.get("started_at") or "",
+        finished_at=data.get("finished_at") or "",
+        stages=data.get("stages") or {},
+        finding=data.get("finding") or {},
+        findings=data.get("findings") or [],
+        error=data.get("error") or "",
+    )
+    write_run_reports(record, runs_dir)
+
+
 def _find_resumable(
     runs_dir: Path, sha: str, model: str, commit: str
 ) -> list[Path]:
     """Run directories whose eval_meta.json matches (module content, model,
-    commit) and that carry a pipeline.json record — chronological order."""
+    commit), that carry a pipeline.json record, and whose run SUCCEEDED
+    (empty error, genuine verdict kind) — chronological order."""
     matches: list[Path] = []
     if not runs_dir.is_dir():
         return matches
@@ -211,7 +289,12 @@ def _find_resumable(
             continue
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            data = json.loads(
+                (d / "pipeline.json").read_text(encoding="utf-8")
+            )
         except (OSError, ValueError):
+            continue
+        if not _run_is_reusable(data):
             continue
         if (
             meta.get("module_sha256") == sha
@@ -281,6 +364,10 @@ def _run_one(
             "started_at": started,
             "finished_at": _ts(),
         }
+    # Report pages + the runs index: shared with `tracehound run`
+    # (runreports) — the summary links every run's report.html, so the
+    # pages must exist (review finding 2).
+    write_run_reports(record, runs_dir)
     finding = record.finding or {}
     kind = str(finding.get("kind", "unknown"))
     cls, candidate = _classify(expected, kind)
@@ -327,7 +414,17 @@ def run_eval(
         raise EvalError(
             "expected.json keys without modules: " + ", ".join(extra)
         )
-    commit = _git_commit()
+    commit, src_dirty = _resolve_commit()
+    # Unknown commit or modified src/ -> runs are recorded but never reused
+    # (review finding 5).
+    reuse_allowed = commit != "unknown" and not src_dirty
+    resume_blocked = ""
+    if resume and not reuse_allowed:
+        resume_blocked = (
+            "tracked files under src/ are modified"
+            if src_dirty
+            else "the tracehound commit is unknown"
+        )
     runs_dir = Path(runs_dir).resolve()
     state = {
         "eval_dir": str(eval_dir),
@@ -336,6 +433,9 @@ def run_eval(
         "expected": expected,
         "model": config.model,
         "commit": commit,
+        "src_dirty": src_dirty,
+        "reuse_allowed": reuse_allowed,
+        "resume_blocked": resume_blocked,
         "repeat": repeat,
         "resume": resume,
         "started_at": _ts(),
@@ -365,20 +465,28 @@ def run_eval(
             sha = _module_sha256(module_path)
             reusable = (
                 _find_resumable(runs_dir, sha, config.model, commit)
-                if resume
+                if (resume and reuse_allowed)
                 else []
             )
             for d in reusable[: min(repeat, len(reusable))]:
                 try:
-                    entry["results"].append(_result_from_run_dir(d, exp))
+                    result = _result_from_run_dir(d, exp)
                 except (OSError, ValueError):
                     break  # corrupt record: run fresh instead
+                # A reused run must still carry its linked report pages.
+                _ensure_run_reports(Path(result["run_dir"]), runs_dir)
+                entry["results"].append(result)
                 _flush()
+            meta_commit = commit + ("+dirty" if src_dirty else "")
             for _ in range(repeat - len(entry["results"])):
                 result = _run_one(
                     module_path, exp, config, runs_dir, java, jar, module_name
                 )
-                _write_eval_meta(result, module_path, sha, config.model, commit)
+                # Failed runs are never recorded for resume (finding 1).
+                if _result_is_reusable(result):
+                    _write_eval_meta(
+                        result, module_path, sha, config.model, meta_commit
+                    )
                 entry["results"].append(result)
                 _flush()
         except Exception as exc:  # noqa: BLE001 — isolation is the requirement
@@ -438,9 +546,27 @@ def render_summary_md(state: dict) -> str:
         f"- started: {state['started_at']} · finished: "
         f"{state['finished_at'] or '(in progress)'}",
         f"- model: {state['model']} · commit: {state['commit']} · "
-        f"repeat: {state['repeat']} · resume: {'yes' if state['resume'] else 'no'}",
+        f"repeat: {state['repeat']} · resume: "
+        + ("yes" if state["resume"] else "no")
+        + (
+            f" (blocked: {state['resume_blocked']})"
+            if state.get("resume_blocked")
+            else ""
+        ),
         f"- expected: `{state['expected_path']}` "
         f"({len(state['expected'])} entries)",
+    ]
+    if state.get("src_dirty"):
+        lines.append(
+            "- NOTE: tracked files under src/ are modified — runs are "
+            "recorded but never reused."
+        )
+    elif state["commit"] == "unknown":
+        lines.append(
+            "- NOTE: the tracehound commit is unknown — runs are recorded "
+            "but never reused."
+        )
+    lines += [
         "",
         _MD_LEGEND,
         "",
@@ -470,12 +596,12 @@ def render_summary_md(state: dict) -> str:
                 f"| {_md_cell(_class_label(r['classification']))} "
                 f"| {'yes' if r['resumed'] else '—'} |"
             )
-    # Candidate hits: the check expression and the executed steps, next to
-    # the classification, so a human can judge them.
+    # Judge-the-check section: candidate hits AND false alarms show their
+    # check expression and executed steps — a human judges both (finding 4).
     cand: list[str] = []
     for m in state["modules"]:
         for r in m["results"]:
-            if not r["candidate"]:
+            if not (r["candidate"] or r["classification"] == "false alarm"):
                 continue
             cand.append(
                 f"### {m['module']} — run `{r['run_id'] or '(unknown)'}` "
@@ -501,7 +627,11 @@ def render_summary_md(state: dict) -> str:
                     cand += b["steps"]
                     cand += ["```", ""]
     if cand:
-        lines += ["", "## Candidate hits — judge the check", ""] + cand
+        lines += [
+            "",
+            "## Judge the check — candidate hits and false alarms",
+            "",
+        ] + cand
     # Disagreements between runs.
     dis: list[str] = []
     for m in state["modules"]:
@@ -544,6 +674,7 @@ _EVAL_CSS = """\
 .eval-hit { background: #fff4e0; color: #9a6700; border: 1px solid #f0d9a8; }
 .eval-miss { background: #fde8e8; color: #b42318; border: 1px solid #f3b4b0; }
 .eval-false-alarm { background: #fde8e8; color: #b42318; border: 1px solid #f3b4b0; }
+.eval-unconfirmed-signal { background: #e7f0fb; color: #1f5fa8; border: 1px solid #bcd4f0; }
 .eval-correct { background: #e7f6ec; color: #1a7f37; border: 1px solid #b7e0c3; }
 .eval-inconclusive { background: #eef1f4; color: #454f59; border: 1px solid #d4dae0; }
 .eval-noexpect { background: #eef1f4; color: #454f59; border: 1px solid #d4dae0; }
@@ -568,6 +699,7 @@ _CLASS_CSS = {
     "hit (candidate)": "eval-hit",
     "miss": "eval-miss",
     "false alarm": "eval-false-alarm",
+    "unconfirmed signal": "eval-unconfirmed-signal",
     "correct": "eval-correct",
     "inconclusive": "eval-inconclusive",
     "no expectation": "eval-noexpect",
@@ -602,11 +734,26 @@ def render_summary_html(state: dict) -> str:
         + " · commit " + _esc(state["commit"])
         + " · repeat " + _esc(state["repeat"])
         + " · resume " + ("yes" if state["resume"] else "no")
+        + (
+            " (blocked: " + _esc(state["resume_blocked"]) + ")"
+            if state.get("resume_blocked")
+            else ""
+        )
         + " · started " + _esc(state["started_at"])
         + " · finished " + _esc(state["finished_at"] or "(in progress)")
         + " · expected " + _esc(state["expected_path"]) + "</p>",
         "</header>",
     ]
+    if state.get("src_dirty"):
+        head.append(
+            '<p class="disagree-strip">NOTE: tracked files under src/ are '
+            "modified — runs are recorded but never reused.</p>"
+        )
+    elif state["commit"] == "unknown":
+        head.append(
+            '<p class="disagree-strip">NOTE: the tracehound commit is '
+            "unknown — runs are recorded but never reused.</p>"
+        )
     body: list[str] = ["<section>", "<h2>Totals (per run)</h2>", "<p>"]
     body.append(
         " · ".join(
@@ -658,11 +805,13 @@ def render_summary_html(state: dict) -> str:
                     + _esc(r["error"][:200]) + "</span>"
                 )
             body.append("</p>")
-            if r["candidate"]:
-                body.append(
-                    '<div class="candidate-badge">candidate hit — judge '
-                    "the check</div>"
+            if r["candidate"] or r["classification"] == "false alarm":
+                badge = (
+                    "candidate hit — judge the check"
+                    if r["candidate"]
+                    else "false alarm — judge the check"
                 )
+                body.append(f'<div class="candidate-badge">{badge}</div>')
                 if not r["check_blocks"]:
                     body.append(
                         '<p class="eval-desc">no check expression recorded'
@@ -686,9 +835,12 @@ def render_summary_html(state: dict) -> str:
         "<footer>",
         "Classification: a confirmed finding on a buggy module is only a "
         "candidate hit — the check expression and the executed steps are "
-        "shown next to it so a human can judge. A run that is inconclusive "
-        "or errored is never counted as correct. Verdict logic is the "
-        "pipeline's; this summary only classifies and presents.",
+        "shown next to it so a human can judge; false alarms show theirs "
+        "too. On a correct module a confirmed finding is a false alarm; "
+        "unconfirmed or observation runs are an unconfirmed signal — never "
+        "counted as correct. A run that is inconclusive or errored is "
+        "never counted as correct. Verdict logic is the pipeline's; this "
+        "summary only classifies and presents.",
         "</footer>",
         "</main>",
         "</body>",

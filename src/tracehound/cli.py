@@ -9,10 +9,9 @@ from pathlib import Path
 
 from .config import Config, ConfigError
 from .evalcmd import EvalError, eval_totals, run_eval
-from .html_report import render_index_html, render_report_html
 from .pipeline import run_pipeline
-from .report import render_report
 from .repro import pytest_available
+from .runreports import write_run_reports
 
 EXIT_OK = 0
 EXIT_PIPELINE_FAILED = 1
@@ -54,14 +53,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         jar=jar,
         module_name=args.module_name,
     )
+    # Report pages + the runs index: shared with `eval` (runreports).
+    write_run_reports(record, args.runs_dir)
     report_path = record.run_dir / "report.md"
-    report_path.write_text(render_report(record), encoding="utf-8")
-    # The HTML presentation: report.html next to report.md, and the runs
-    # index regenerated AFTER this run's page exists (the index links it).
     html_path = record.run_dir / "report.html"
-    html_path.write_text(render_report_html(record), encoding="utf-8")
     index_path = Path(args.runs_dir) / "index.html"
-    index_path.write_text(render_index_html(Path(args.runs_dir)), encoding="utf-8")
 
     findings = record.findings or ([record.finding] if record.finding else [])
     summary = ", ".join(
@@ -129,7 +125,14 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         f"  modules: {len(state['modules'])} · runs: {runs} · "
         f"repeat: {state['repeat']} · resume: {'yes' if state['resume'] else 'no'}"
     )
-    print(f"  commit: {state['commit']} · model: {state['model']}")
+    commit_note = ""
+    if state["src_dirty"]:
+        commit_note = " (src/ modified — runs not reused)"
+    elif state["commit"] == "unknown":
+        commit_note = " (commit unknown — runs not reused)"
+    print(
+        f"  commit: {state['commit']}{commit_note} · model: {state['model']}"
+    )
     print("  " + " · ".join(f"{label}: {n}" for label, n in counts.items() if n))
     if disagreements:
         print(f"  disagreements: {disagreements} module(s)")

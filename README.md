@@ -213,14 +213,18 @@ compares each verdict with `<dir>/expected.json`
 (`{"mod_x": "buggy" | "correct", ...}`) and writes `<dir>/summary.md` +
 `<dir>/summary.html`. Classification per run: a confirmed finding on a buggy
 module is only a **candidate hit** — its check expression and the executed
-steps are shown next to it so a human can judge; inconclusive or errored runs
-are never counted as correct. `--repeat N` runs each module N times and shows
+steps are shown next to it so a human can judge (false alarms show theirs
+too); inconclusive or errored runs are never counted as correct. On a
+correct module a clean `none` is correct; a confirmed finding is a false
+alarm; unconfirmed/observation runs are an "unconfirmed signal" — never
+counted as correct. `--repeat N` runs each module N times and shows
 disagreement between runs; `--resume` skips finished runs with the same
-commit, model and module content. One failing module never stops the rest —
-results are written as they arrive. Verdict logic is the pipeline's; the eval
-only classifies and presents. `eval/set1/expected.json` records the
-expectations from `eval/expected.md` (mod_d as it is, without the caller
-contract).
+commit, model and module content (failed runs are never reused; an unknown
+commit or modified `src/` blocks reuse). One failing module never stops the
+rest — results are written as they arrive. Verdict logic is the pipeline's;
+the eval only classifies and presents. `eval/set1/expected.json` records
+the expectations from `eval/expected.md` (mod_d as it is, without the
+caller contract).
 
 ## Repository layout
 

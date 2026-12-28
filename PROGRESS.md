@@ -1108,6 +1108,62 @@ Mock server only; no live-model eval was run.
 
 ---
 
+## Eval review findings 1-6 — feat/eval-command, 2026-12-28 11:30 (Europe/Oslo) — verified, 167/167 tests
+
+André's six review findings on the eval command, fixed on the same branch.
+Failing tests written first for findings 1 and 2 (RED confirmed: a failed run
+was reused `0 == 4` calls; dead summary links; missing report pages), then
+implemented.
+
+1. **Resume never reuses failed runs.** A run is reusable only with an empty
+   pipeline error and a finding kind other than error/unknown (a genuine
+   inconclusive verdict IS reusable). `eval_meta.json` is now written only
+   for successful runs, and `_find_resumable` re-validates pipeline.json
+   (belt and braces). Test: LLM server down -> run fails and is recorded;
+   server up with `--resume` -> the module re-runs (4 calls, 2 run dirs).
+2. **No more dead summary links.** Report writing moved out of `_cmd_run`
+   into `src/tracehound/runreports.py` (`write_run_reports`: report.md +
+   report.html + regenerated runs/index.html), used by both `run` and
+   `eval`. Reused runs missing their pages (created before this fix) get
+   them rebuilt from pipeline.json — the renderers already handle the
+   non-persisted sections as "not produced". Tests: every summary link
+   resolves to an existing report.html + report.md, the index lists both
+   runs; the resume-rebuild path.
+3. **"Unconfirmed signal" class.** On a correct module only `confirmed` is
+   a false alarm; `unconfirmed`/`observation` runs form their own class —
+   never counted as correct. (Fixture note: a false alarm on the correct
+   module needs a check that evaluates false on correct code — the 4-action
+   TLC trace forces a 4-step plan; `r4` fails on the fixed code.)
+4. **False alarms show their check + steps** — the md section is now "Judge
+   the check — candidate hits and false alarms"; the html badge reads
+   "false alarm — judge the check".
+5. **Commit resolved from the tracehound source location** (package
+   parents[2]), never the cwd. Modified tracked files under `src/` or an
+   unknown commit are recorded (summary NOTE + CLI marker + `+dirty` in
+   eval_meta) and block run reuse. Tests: chdir'd resolution still works;
+   dirty-src and unknown-commit both re-run under `--resume` and record the
+   reason.
+6. **`.gitignore`**: `eval/*/summary.md` + `eval/*/summary.html`.
+
+Verdict logic untouched; nothing tuned against eval/set1; mock server only.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/test_eval_cmd.py
+12 passed in 44.80s
+
+$ .venv/Scripts/python.exe -m pytest tests/
+167 passed in 154.61s (0:02:34)
+```
+
+RED evidence for findings 1+2 (before implementation): `assert 0 == 4`
+(failed run reused), `dead link: ../runs/.../report.html`, missing
+report.md on resume. Resume-dependent tests control the commit seam
+(`_resolve_commit` monkeypatched) so they never depend on the repo's state.
+
+---
+
 
 
 
