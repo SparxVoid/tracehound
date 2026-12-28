@@ -66,6 +66,17 @@ invariant (`arbitrary_ack_delay_tolerated`): exactly the anti-pattern the
 rule forbids. An invariant states a property the code must guarantee, not a
 property the caller or environment promises.
 
+## fix/spec-pitfalls: live-eval status (André, 2026-12-28)
+
+- Last live round: mod_a, mod_d (with the caller contract) and mod_f
+  confirmed; mod_c unconfirmed because the spec changed MAX_TRANSMISSIONS
+  from 3 to 2.
+- The fix in 93e162c (case/underscore-insensitive constant comparison) has
+  not been run against the live model.
+- A renamed constant (for example Limit) is still not detected (by design:
+  bounds under a genuinely different name stay free).
+- mod_b and mod_e have not been run since the repro redesign.
+
 ## Standing instruction (André, 2026-12-27)
 
 **Do not tune anything further against eval/set1.** The rules derived from
