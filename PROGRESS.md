@@ -1434,6 +1434,91 @@ $ .venv/Scripts/python.exe -m pytest
 
 ---
 
+## Spec feedback + vacuity + prompt rules — fix/spec-feedback, 2026-12-28 23:04 (Europe/Oslo) — verified, 190/190 tests
+
+Three review points on the spec stage (André, 2026-12-28): the model
+feedback must carry the whole TLC error block, the vacuity check must not
+report a reset-style action as "never changed state", and the spec prompt
+gets two new rules.
+
+### a) The whole error block in the feedback (spec errors and witness errors)
+
+`_feedback_text` kept the LAST 2000 characters of the TLC output — in an
+error run the coverage statistics block (long with many variables/actions)
+comes AFTER the error block, so tail truncation pushed the error block out:
+the model never saw the exception text, the source positions or the
+nested-expression positions it needed. New `_error_region` extracts TLC's
+error-reporting region — from the first `*** Errors:` detail block or
+`Error:` line to the first statistics marker — and the feedback keeps it IN
+FULL (the statistics never push it out; a block larger than the budget is
+kept whole — the block is the point). Timeout output without an error
+marker falls back to the tail window. The witness gate's two error paths
+now feed the whole region to the model (the report detail stays a short
+single line).
+
+Probe evidence: a 17-variable spec with a runtime field error produced
+6111 characters of output; the error block sat at lines 23–49 and the
+coverage block from line 69 — the position lines and the nested-position
+header were both outside the tail-2000 window.
+
+### b) Vacuity: a reset back to Init is not "never changed state"
+
+TLC's coverage `changed` counter counts transitions to NEW (unseen)
+states (probe: `Reset` (x' = 0) and a real no-op (x' = x) BOTH show
+`0:4`) — coverage alone cannot tell a reset-style action (successors all
+already-seen) from an action that really never changes state.
+`_vacuity_problems` is now structural: a FIRED action (evaluated ≥ 1) is
+reported as "never changed state" only when its definition really never
+changes any variable (new `_action_can_change_state`: every primed
+assignment is the identity `v' = v` / tuple-to-itself, or UNCHANGED/TRUE
+only). An action that can change state but only reaches already-seen
+successors is no longer flagged; an action that never fires (0:0) is
+reported separately ("never fired"). The existing vacuity tests
+(TRUE/UNCHANGED `Timeout`, unwritten `y`) are unchanged and still flag.
+
+### c) Spec prompt rules
+
+Two new hard rules: a constructor is Init, never an action (the source's
+constructor / initial setup builds the FIRST state — a predicate over the
+variables, never a primed transition); and a sentinel for "no value" must
+have the same type as the values it is compared with (an integer-valued
+variable uses an integer sentinel — a mixed-type comparison fails in TLC).
+
+### Regression tests (5 new, real TLC + mock LLM server; 185 → 190)
+
+- `test_tlc_error_feedback_keeps_the_whole_error_block` — 17-variable spec,
+  runtime error + coverage: the feedback carries the nested-expression
+  positions (`N. Line X, column Y ... in Model`) that tail-2000 pushed out.
+- `test_witness_error_feedback_keeps_the_whole_error_block` — string
+  witness for an integer variable → TLC error in the witness run: the
+  feedback carries the whole error block, not just the `Error:` lines.
+- `test_reset_action_with_already_seen_successors_is_not_vacuous` — Reset
+  (x' = 0) in a passing spec: clean pass, non-vacuous (was: inconclusive,
+  "never changed state").
+- `test_action_can_change_state_is_structural` — unit: identity/UNCHANGED/
+  TRUE → cannot change; non-identity assignment, tuple bump, parameterized
+  assignment → can change; unknown shape → never suppressed.
+- `test_prompt_contains_constructor_and_sentinel_rules` — both rules are
+  in the system prompt.
+
+RED confirmed first for all five. The only verdict-behaviour change is (b);
+eval/ untouched; no existing test weakened.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+190 passed in 297.79s (0:04:57)
+```
+
+Not verified against a live model: the prompt rules (c) and the feedback
+wording are mock-server verified only (`TRACEHOUND_*` still unset — André's
+choice). The "TLC threw an unexpected exception" shape is handled
+generically (the whole region is kept); that exact message was not
+reproduced locally.
+
+---
+
 
 
 

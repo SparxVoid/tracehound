@@ -63,6 +63,10 @@ Hard rules:
 - The tla string must be a complete, self-contained TLA+ module:
   ---- MODULE ... ---- ... ====  with EXTENDS (Integers, FiniteSets, Sequences as needed),
   VARIABLE(S), Init, one action per modeled event, Next, Spec == Init /\\ [][Next]_vars.
+- A constructor is Init, never an action: the source's constructor /
+  initial setup builds the FIRST state — express it as Init, a predicate
+  over the variables, never as a primed transition. Actions are steps
+  between states; nothing is "constructed" by an action.
 - ONE invariant operator per modeled invariant, named EXACTLY after the
   modeled invariant name (if a name is not a valid TLA+ identifier, sanitize
   it by replacing invalid characters with "_" — and use that sanitized name
@@ -156,6 +160,10 @@ Hard rules:
   known ids, ...). The witness gate checks every witness state against
   TypeOK — a witness outside the declared domains is not type-correct
   evidence and is rejected.
+- A sentinel for "no value" must have the same type as the values it is compared with:
+  an integer-valued variable uses an integer sentinel (e.g. -1), never a
+  string or a record — comparing a sentinel of a different type with the
+  values fails in TLC.
 - Value flow between methods: when one action returns a value that another
   action accepts (e.g. send() returns a message id that ack(id) consumes),
   model the pending values explicitly as a set (e.g. Pending). The
@@ -1419,17 +1427,21 @@ def _run_witness_checks(
                     )
                     continue
                 if to_result.status not in ("pass", "violation"):
-                    excerpt = "; ".join(to_result.errors[:3]) if to_result.errors else (
+                    short = "; ".join(to_result.errors[:3]) if to_result.errors else (
                         f"TLC status {to_result.status}"
                     )
+                    # The model feedback carries the WHOLE error block —
+                    # the exception text and the source positions included
+                    # (the report detail stays a single line).
+                    block = _error_region(to_result.output) or short
                     results.append({
                         "name": name, "status": "invalid",
                         "detail": "the witness state is not type-correct "
-                        f"(TypeOK check: {excerpt})",
+                        f"(TypeOK check: {short})",
                     })
                     problems.append(
                         f"witness for '{name}' is not type-correct (TypeOK "
-                        f"check reported: {excerpt})"
+                        f"check reported:\n{block})"
                     )
                     continue
             work = Path(tmp) / re.sub(r"\W", "_", name)
@@ -1479,16 +1491,20 @@ def _run_witness_checks(
                     "space or simplify the witness"
                 )
             else:
-                excerpt = "; ".join(result.errors[:3]) if result.errors else (
+                short = "; ".join(result.errors[:3]) if result.errors else (
                     f"TLC status {result.status}"
                 )
+                # The model feedback carries the WHOLE error block — the
+                # exception text and the source positions included — not
+                # just the 'Error:' lines (the report detail stays short).
+                block = _error_region(result.output) or short
                 results.append({
                     "name": name, "status": "invalid",
-                    "detail": f"the witness state is not type-correct: {excerpt}",
+                    "detail": f"the witness state is not type-correct: {short}",
                 })
                 problems.append(
-                    f"witness for '{name}' is not type-correct (TLC reported: "
-                    f"{excerpt}) — every witness value must fit the variable's "
+                    f"witness for '{name}' is not type-correct (TLC reported:\n"
+                    f"{block}) — every witness value must fit the variable's "
                     "type"
                 )
     return results, problems
@@ -1536,13 +1552,20 @@ def _validate_structure(
 #
 # A TLC "pass" is only valid when the explored state space shows that every
 # action can fire and change state and every variable changes somewhere.
-# Action coverage comes from TLC's -coverage statistics (first number = how
-# often the action changed state; verified: a FALSE-guarded action shows
-# 0:0). The variable statistic is NOT a reliable change counter at the 0/1
-# boundary (TLC prints 1 both for "never changed" and "changed once" — see
-# PROGRESS.md), so "every variable changes somewhere" is checked
-# structurally: every declared VARIABLE must be written (primed) by some
-# action, not merely UNCHANGED.
+# Action coverage comes from TLC's -coverage statistics. The first number is
+# NOT "how often the action changed state" in the value sense: it counts
+# transitions to NEW (unseen) states (verified 2026-12-28 with a probe: a
+# FALSE-guarded action shows 0:0, but an action whose successors are all
+# already-seen — e.g. a reset back to Init — shows 0:n exactly like a real
+# no-op). Coverage alone therefore cannot tell a reset from a no-op: an
+# action is only reported as "never changed state" when it FIRES
+# (evaluated >= 1) and its DEFINITION really never changes any variable
+# (every primed assignment is the identity, or UNCHANGED / TRUE only). An
+# action that never fires (0:0) is reported separately. The variable
+# statistic is NOT a reliable change counter at the 0/1 boundary (TLC prints
+# 1 both for "never changed" and "changed once" — see PROGRESS.md), so
+# "every variable changes somewhere" is checked structurally: every declared
+# VARIABLE must be written (primed) by some action, not merely UNCHANGED.
 
 _VARIABLE_DECL_RE = re.compile(r"^VARIABLES?\s+(.+)$", re.M)
 
@@ -1601,6 +1624,54 @@ def _written_variables(tla: str) -> set[str]:
     return written
 
 
+def _action_body(tla: str, name: str) -> str | None:
+    """Text of the action definition ``name == ...`` (up to the next
+    top-level definition or the module end — the same heuristic as
+    _invariant_body). None when the tla does not define the operator."""
+    m = re.search(
+        rf"^{re.escape(name)}\s*==(.*?)(?=^\w+(?:\s*\([^)]*\))?\s*==|^====|\Z)",
+        tla, re.M | re.S,
+    )
+    return m.group(1) if m else None
+
+
+def _norm_tuple(content: str) -> str:
+    """Whitespace-insensitive comparison key for a tuple literal's content
+    (the outer << >> stripped when present)."""
+    s = content.strip()
+    if s.startswith("<<") and s.endswith(">>"):
+        s = s[2:-2]
+    return re.sub(r"\s+", "", s)
+
+
+def _action_can_change_state(tla: str, name: str, declared: set[str]) -> bool:
+    """Structural: can this action's DEFINITION change any declared
+    variable?
+
+    TLC's coverage 'changed' counter counts transitions to NEW states, so
+    an action whose successors are all already-seen (a reset back to Init)
+    shows 0 there — a property of the explored state space, not of the
+    action. The genuine vacuity signal is an action that really never
+    changes any variable: no primed assignment at all (TRUE / UNCHANGED
+    only), or every primed assignment is the identity ('v' = v, or a tuple
+    assigned to itself). An unknown shape is reported as able to change —
+    the reset fix must never suppress a signal it cannot decide.
+    """
+    body = _action_body(tla, name)
+    if body is None:
+        return True
+    # Primed single-variable assignments: 'v' = <rhs> or 'v' \in <rhs>.
+    for m in re.finditer(r"\b(\w+)'\s*(?:=|\\in)\s*(.*)$", body, re.M):
+        var, rhs = m.group(1), m.group(2).strip()
+        if var in declared and rhs != var:
+            return True
+    # Primed tuples: identity iff the tuple content is unchanged.
+    for m in re.finditer(r"<<(.*?)>>'\s*(?:=|\\in)\s*(.*)$", body, re.M):
+        if _norm_tuple(m.group(1)) != _norm_tuple(m.group(2)):
+            return True
+    return False
+
+
 def _vacuity_problems(result: TlcResult, tla: str) -> list[str]:
     """Why a passing TLC run may be vacuous; empty list = non-vacuous pass.
     Only evaluated for status "pass" (a violation is a verdict; errors feed
@@ -1614,16 +1685,30 @@ def _vacuity_problems(result: TlcResult, tla: str) -> list[str]:
             "TLC pass without coverage statistics — non-vacuity cannot be "
             "verified; the run must not be reported as 'no violation'"
         ]
-    for name, (changed, _evaluated) in sorted(coverage.get("actions", {}).items()):
+    declared = _declared_variables(tla)
+    for name, (changed, evaluated) in sorted(coverage.get("actions", {}).items()):
         if name == "Init":
             continue
         if changed < 1:
-            problems.append(
-                f"action '{name}' never changed state in the explored state "
-                "space (coverage 0) — every action must be able to fire and "
-                "change state"
-            )
-    never_written = _declared_variables(tla) - _written_variables(tla)
+            if evaluated < 1:
+                problems.append(
+                    f"action '{name}' never fired in the explored state "
+                    "space (coverage 0:0) — every action must be able to "
+                    "fire and change state"
+                )
+            elif _action_can_change_state(tla, name, declared):
+                # Successors all already-seen (e.g. a reset back to Init):
+                # the counter shows 0 because no NEW state was reached —
+                # a property of the explored state space, not of the
+                # action. The action CAN change state: not a vacuity signal.
+                continue
+            else:
+                problems.append(
+                    f"action '{name}' never changed state in the explored state "
+                    "space (coverage 0) — every action must be able to fire and "
+                    "change state"
+                )
+    never_written = declared - _written_variables(tla)
     for v in sorted(never_written):
         problems.append(
             f"variable '{v}' is declared but no action ever writes it (only "
@@ -1634,10 +1719,62 @@ def _vacuity_problems(result: TlcResult, tla: str) -> list[str]:
     return problems
 
 
+# --- feedback: the error block must survive the truncation --------------------
+#
+# TLC's error reporting: parse/semantic errors print a '*** Errors: N'
+# detail block (source positions + messages) BEFORE the
+# 'Error: Parsing or semantic analysis failed.' line; runtime errors print
+# the 'Error:' line followed by continuation lines (the offending value,
+# the source positions, the nested-expression positions — and for an
+# unexpected exception, the exception text). The coverage statistics block
+# comes last and can be long: the feedback keeps the WHOLE error region, so
+# the statistics never push the error block out (the model could not see
+# the exception text and source positions it needed to fix the spec).
+
+_ERROR_MARK_RE = re.compile(r"^(?:Error: |\*\*\* Errors:)")
+_STATS_MARK_RE = re.compile(
+    r"^(?:The coverage statistics at |\d+ states generated|End of statistics\.)"
+)
+
+
+def _error_region(output: str) -> str:
+    """TLC's error-reporting region: from the first error-marker line
+    ('*** Errors:' detail block or 'Error:' line) to the first statistics
+    marker ('The coverage statistics at ...', 'N states generated',
+    'End of statistics.') or the end of the output.
+
+    Everything TLC prints under an error is part of the region — the
+    exception text, the source positions, the nested-expression positions —
+    while the coverage statistics that follow are not. Returns "" when the
+    output carries no error marker (e.g. a timeout's partial output).
+    """
+    lines = output.splitlines()
+    start = next((i for i, ln in enumerate(lines) if _ERROR_MARK_RE.match(ln)), None)
+    if start is None:
+        return ""
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if _STATS_MARK_RE.match(lines[i]):
+            end = i
+            break
+    return "\n".join(lines[start:end]).strip()
+
+
 def _feedback_text(result: TlcResult) -> str:
-    """Compact TLC output for the feedback prompt."""
+    """Compact TLC output for the feedback prompt.
+
+    The error region is kept IN FULL — it carries the exception text and
+    the source positions the model needs — and the coverage statistics that
+    follow it never push it out; an error block larger than the budget (a
+    long stack trace) is kept whole anyway, the block being the point.
+    Output without an error marker (a timeout's partial output) falls back
+    to the tail window.
+    """
     text = result.output
-    if len(text) > FEEDBACK_OUTPUT_LIMIT:
+    region = _error_region(text)
+    if region:
+        text = region
+    elif len(text) > FEEDBACK_OUTPUT_LIMIT:
         text = "...(truncated)...\n" + text[-FEEDBACK_OUTPUT_LIMIT:]
     lines = [f"status: {result.status}"]
     if result.errors:

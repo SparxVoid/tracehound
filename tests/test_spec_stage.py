@@ -1432,3 +1432,166 @@ def test_passed_invariant_in_violating_run_is_labelled_not_checked():
     assert by_name["non_negative"]["status"] == "not_checked"
     assert "not checked" in by_name["non_negative"]["detail"]
     assert "another invariant" in by_name["non_negative"]["detail"]
+
+
+# --- spec feedback: the whole error block reaches the model --------------------
+
+
+def _big_runtime_error_tla(n: int = 16) -> str:
+    """A spec with n+1 variables whose invariant fails at runtime in the
+    initial state (a record field that does not exist). Many variables make
+    TLC's coverage block (entries + sub-lines) large, so the error block
+    sits far from the end of the output: a feedback that keeps only a tail
+    window lets the coverage statistics push the error block out."""
+    names = [f"v{i:02d}" for i in range(1, n + 1)]
+    init_conj = " \n        /\\ ".join([f"{v} = 0" for v in names] + ["r = [a |-> 1]"])
+    step_conj = " \n        /\\ ".join(
+        ["v01' = IF v01 < 2 THEN v01 + 1 ELSE v01"]
+        + [f"{v}' = {v}" for v in names[1:]]
+        + ["r' = r"]
+    )
+    frame = "<<v01, " + ", ".join(names[1:]) + ", r>>"
+    return f"""\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLES {", ".join(names)}, r
+Init == /\\ {init_conj}
+Step == /\\ {step_conj}
+Next == Step
+Spec == Init /\\ [][Step]_{frame}
+bounded == r.b = 1
+====
+"""
+
+
+def test_tlc_error_feedback_keeps_the_whole_error_block():
+    """Regression (spec feedback): the feedback for a TLC error carries the
+    WHOLE error block — the source positions and the nested-expression
+    positions TLC prints under the 'Error:' lines — even when the coverage
+    statistics (which follow the block and are long) would push it out of
+    a tail window. The model needs the positions to fix the spec."""
+    big_tla = _big_runtime_error_tla()
+    with MockLLMServer(responses=[_reply(big_tla), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "Error: Attempted to select nonexistent field" in feedback
+    # the nested-expression positions: continuation lines of the error
+    # block in a format the coverage entries never use — outside any tail
+    # window of the full output
+    assert "expressions at the following positions" in feedback
+    assert re.search(
+        r"^\d+\. Line \d+, column \d+ to line \d+, column \d+ in Model",
+        feedback,
+        re.M,
+    )
+
+
+def test_witness_error_feedback_keeps_the_whole_error_block():
+    """Regression (spec feedback): a witness TLC run that errors (a string
+    witness for an integer variable) is fed back with the WHOLE error block
+    — the exception text and the nested-expression positions — not just the
+    'Error:' lines the old excerpt joined."""
+    bad = _reply(VALID_TLA, witnesses={"bounded": {"retries": "not a number"}})
+    good = _reply(VALID_TLA, witnesses={"bounded": {"retries": 4}})
+    with MockLLMServer(responses=[bad, good]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, max_attempts=2
+        )
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "not type-correct" in feedback
+    # the numbered nested-expression positions are continuation lines of
+    # the witness run's error block
+    assert re.search(
+        r"Line \d+, column \d+ to line \d+, column \d+ in Model", feedback
+    )
+
+
+# --- regression (vacuity): a reset back to Init is not 'never changed state' --
+
+RESET_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Reset == retries' = 0
+Next == Send \\/ Reset
+Spec == Init /\\ [][Next]_retries
+bounded == retries <= 3
+====
+"""
+
+
+def test_reset_action_with_already_seen_successors_is_not_vacuous():
+    """Regression (vacuity, real TLC): 'Reset' assigns retries' = 0 — its
+    successors are the already-seen Init state, so TLC's coverage counter
+    (transitions to NEW states) shows 0 for it. That is a property of the
+    explored state space, not of the action: Reset CAN change state, so the
+    pass is NOT vacuous because of it. (The counter cannot tell Reset from
+    a real no-op — both show 0:n — so the check must be structural.)"""
+    with MockLLMServer(
+        responses=[_reply(RESET_TLA, witnesses={"bounded": {"retries": 4}})] * 5
+    ) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.vacuous is False
+    assert artifacts.vacuity_reasons == []
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+
+
+STRUCT_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLES x, y
+Init == /\\ x = 0
+        /\\ y = 0
+Reset == x' = 0
+Noop == /\\ x' = x
+        /\\ y' = y
+Stut == TRUE /\\ UNCHANGED <<x, y>>
+Mixed == /\\ x' = x
+         /\\ y' = y + 1
+BumpTuple == <<x, y>>' = <<x + 1, y>>
+IdentTuple == <<x, y>>' = <<x, y>>
+SendId(id) == /\\ id \\in {1, 2}
+              /\\ x' = id
+====
+"""
+
+
+def test_action_can_change_state_is_structural():
+    """Unit level (vacuity fix): 'can change state' is decided from the
+    action's DEFINITION, not from TLC's coverage counter (Reset and a real
+    no-op show the same 0:n). An action whose every primed assignment is
+    the identity (or UNCHANGED / TRUE only) really never changes any
+    variable; anything else can. An unknown shape is never suppressed."""
+    from tracehound.spec import _action_can_change_state
+
+    declared = {"x", "y"}
+    assert _action_can_change_state(STRUCT_TLA, "Reset", declared) is True
+    assert _action_can_change_state(STRUCT_TLA, "Noop", declared) is False
+    assert _action_can_change_state(STRUCT_TLA, "Stut", declared) is False
+    assert _action_can_change_state(STRUCT_TLA, "Mixed", declared) is True
+    assert _action_can_change_state(STRUCT_TLA, "BumpTuple", declared) is True
+    assert _action_can_change_state(STRUCT_TLA, "IdentTuple", declared) is False
+    assert _action_can_change_state(STRUCT_TLA, "SendId", declared) is True
+    assert _action_can_change_state(STRUCT_TLA, "Missing", declared) is True
+
+
+# --- regression (spec prompt): constructor + sentinel rules -------------------
+
+
+def test_prompt_contains_constructor_and_sentinel_rules():
+    """Regression (spec prompt): the spec prompt carries two rules —
+    a constructor is Init, never an action; and a sentinel for 'no value'
+    must have the same type as the values it is compared with."""
+    with MockLLMServer(responses=[_reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    system = srv.requests[0]["body"]["messages"][0]["content"]
+    assert "A constructor is Init, never an action" in system
+    assert "same type as the values it is compared with" in system
