@@ -1042,6 +1042,72 @@ index row (mod_f / CONFIRMED / 3m 55s) all render clean; no visual defects.
 
 ---
 
+## Eval command: `tracehound eval <dir>` — feat/eval-command, 2026-12-28 10:21 (Europe/Oslo) — verified, 160/160 tests
+
+`tracehound eval <dir>` runs the full pipeline on every top-level `*.py`
+module in `<dir>` (sorted), compares each verdict with `<dir>/expected.json`
+(per module `"buggy"` or `"correct"`) and writes `<dir>/summary.md` +
+`<dir>/summary.html`. `eval/set1/expected.json` is created from
+`eval/expected.md` (mod_d as it is, without the caller contract):
+a=buggy, b=correct, c=buggy, d=buggy, e=correct, f=buggy. Nothing is tuned
+against set1; verdict logic is untouched — the eval only classifies and
+presents (finding kinds and report logic unchanged).
+
+Classification (per run; totals count every run):
+
+- inconclusive/error/unknown kind -> inconclusive — never counted as correct
+  (André's rule).
+- buggy: confirmed -> hit, always a candidate hit (the check expression and
+  the executed steps are shown next to it so a human can judge); every other
+  kind -> miss (an observation is not grounded — never a hit; expected.md
+  allows honest observation runs, this eval is deliberately strict about it).
+- correct: a clean none -> correct; confirmed/unconfirmed/observation ->
+  false alarm (any bug signal on defect-free code).
+- no expected.json entry -> listed, not classified; an expected.json key
+  without a module is a usage error (typo protection).
+
+Robustness: one failing module never stops the rest (every run isolated; an
+unexpected exception becomes an error result and the eval continues);
+results are written as they arrive (summary.md/html re-rendered after every
+run and every reused run); `--repeat N` runs each module N times and shows
+disagreement between runs; `--resume` reuses finished runs whose
+`eval_meta.json` matches the current commit (short sha from cwd), model and
+module content (sha256 of the file bytes) — plain `run` directories are
+never picked up.
+
+Changes:
+
+- `src/tracehound/evalcmd.py` (new): run_eval orchestration, the
+  classification mapping, summary renderers (md + self-contained html
+  reusing html_report's CSS and escaping).
+- `src/tracehound/cli.py`: `eval` subcommand (--repeat, --resume, --runs-dir,
+  --module-name, --java, --jar); config/pytest fail-fast like `run`.
+- `eval/set1/expected.json` (new), `README.md` (eval section), tests below.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/test_eval_cmd.py -v
+5 passed in 14.85s
+
+$ .venv/Scripts/python.exe -m pytest tests/
+160 passed in 126.89s (0:02:06)
+```
+
+Tests cover: classification + summaries (hit (candidate)/correct/
+inconclusive; inconclusive never counted as correct), candidate check +
+steps shown, escaping of a hostile invariant description, self-contained
+html, `--repeat` disagreement, failure isolation + results-written-as-they-
+arrive, `--resume` reuse and re-run after a content change, expected.json
+validation. Visual acceptance (real browser, mock-server eval of 3 modules):
+totals badges, per-module cards, candidate-hit block with dark check block +
+numbered step timeline, escaped hostile text as literal text, zero
+script/link tags. The first render showed the expected label reading like a
+classification — fixed by rendering it as a quiet "expected: X" outline.
+Mock server only; no live-model eval was run.
+
+---
+
 
 
 

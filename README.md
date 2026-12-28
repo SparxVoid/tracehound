@@ -202,6 +202,26 @@ writes `runs/<id>/report.md`, `runs/<id>/report.html` and `runs/index.html`
 plus all intermediates. See PROGRESS.md for the actual verified behavior of
 each milestone.
 
+### Evaluating a directory of modules
+
+```
+tracehound eval <dir> [--repeat N] [--resume]
+```
+
+runs the full pipeline on every top-level `*.py` module in `<dir>` (sorted),
+compares each verdict with `<dir>/expected.json`
+(`{"mod_x": "buggy" | "correct", ...}`) and writes `<dir>/summary.md` +
+`<dir>/summary.html`. Classification per run: a confirmed finding on a buggy
+module is only a **candidate hit** — its check expression and the executed
+steps are shown next to it so a human can judge; inconclusive or errored runs
+are never counted as correct. `--repeat N` runs each module N times and shows
+disagreement between runs; `--resume` skips finished runs with the same
+commit, model and module content. One failing module never stops the rest —
+results are written as they arrive. Verdict logic is the pipeline's; the eval
+only classifies and presents. `eval/set1/expected.json` records the
+expectations from `eval/expected.md` (mod_d as it is, without the caller
+contract).
+
 ## Repository layout
 
 ```
@@ -214,7 +234,7 @@ src/tracehound/      the pipeline (cli, config, llm, model, spec, tlc,
 tests/               unit + integration tests, TLC fixtures, mock LLM server
 examples/            demo modules (retry/ACK with a known bug)
 eval/                eval set 1 modules (eval/set1/), expected outcomes
-                     (expected.md), evaluation log (EVAL.md)
+                     (expected.md, expected.json), evaluation log (EVAL.md)
 tools/               tla2tools.jar + fetch script + preflight smoke specs
 runs/                generated run artifacts (gitignored)
 ```

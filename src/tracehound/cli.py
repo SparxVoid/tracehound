@@ -1,4 +1,5 @@
-"""Command-line interface: ``tracehound run <path>``."""
+"""Command-line interface: ``tracehound run <path>`` and
+``tracehound eval <dir>``."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import Config, ConfigError
+from .evalcmd import EvalError, eval_totals, run_eval
 from .html_report import render_index_html, render_report_html
 from .pipeline import run_pipeline
 from .report import render_report
@@ -79,6 +81,63 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    eval_dir = Path(args.dir)
+    if not eval_dir.is_dir():
+        print(f"tracehound eval: eval dir not found: {eval_dir}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.repeat < 1:
+        print("tracehound eval: --repeat must be >= 1", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        config = Config.from_env()
+    except ConfigError as exc:
+        print(f"tracehound eval: configuration error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if not pytest_available():
+        # The repro stage runs the harness as `python -m pytest`, so the CLI's
+        # interpreter must be able to import pytest — a venv without it would
+        # produce inconclusive repro stages instead of a verdict.
+        print(
+            "tracehound eval: pytest is not available in this interpreter "
+            f"({sys.executable}); the repro stage needs it. Install it "
+            "(pip install pytest) or run tracehound with an interpreter that "
+            "has it.",
+            file=sys.stderr,
+        )
+        return EXIT_PIPELINE_FAILED
+    java = args.java or config.java
+    jar = args.jar or (config.jar if config.jar else None)
+    try:
+        state = run_eval(
+            eval_dir,
+            config,
+            repeat=args.repeat,
+            resume=args.resume,
+            runs_dir=args.runs_dir,
+            java=java,
+            jar=jar,
+            module_name=args.module_name,
+        )
+    except EvalError as exc:
+        print(f"tracehound eval: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    counts, disagreements = eval_totals(state)
+    runs = sum(len(m["results"]) for m in state["modules"])
+    print(f"tracehound eval {state['dir_name']}")
+    print(
+        f"  modules: {len(state['modules'])} · runs: {runs} · "
+        f"repeat: {state['repeat']} · resume: {'yes' if state['resume'] else 'no'}"
+    )
+    print(f"  commit: {state['commit']} · model: {state['model']}")
+    print("  " + " · ".join(f"{label}: {n}" for label, n in counts.items() if n))
+    if disagreements:
+        print(f"  disagreements: {disagreements} module(s)")
+    print(f"  summary: {eval_dir / 'summary.md'}")
+    print(f"  html: {eval_dir / 'summary.html'}")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="tracehound",
@@ -92,9 +151,22 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--module-name", default="Model", help="TLA+ module name (default: Model)")
     run_p.add_argument("--java", default=None, help="java executable (default: TRACEHOUND_JAVA or 'java')")
     run_p.add_argument("--jar", default=None, help="tla2tools.jar path (default: TRACEHOUND_JAR or auto)")
+    eval_p = sub.add_parser(
+        "eval",
+        help="run every module in a directory and compare with expected.json",
+    )
+    eval_p.add_argument("dir", help="directory of modules to evaluate (must contain expected.json)")
+    eval_p.add_argument("--repeat", type=int, default=1, help="runs per module; disagreements between runs are shown (default: 1)")
+    eval_p.add_argument("--resume", action="store_true", help="skip finished runs (same commit, model and module content)")
+    eval_p.add_argument("--runs-dir", default="runs", help="where run directories are written (default: runs)")
+    eval_p.add_argument("--module-name", default="Model", help="TLA+ module name (default: Model)")
+    eval_p.add_argument("--java", default=None, help="java executable (default: TRACEHOUND_JAVA or 'java')")
+    eval_p.add_argument("--jar", default=None, help="tla2tools.jar path (default: TRACEHOUND_JAR or auto)")
     args = parser.parse_args(argv)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "eval":
+        return _cmd_eval(args)
     return EXIT_USAGE
 
 
