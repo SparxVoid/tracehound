@@ -128,7 +128,8 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,  # adversarial grounding check for success_bound
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -206,7 +207,8 @@ def test_no_violation_run(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 6}}}),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -316,21 +318,32 @@ ack_subset == acked \\subseteq sent
 """
 
 
-def test_undecidable_falsifiability_blocks_none_verdict(tmp_path, monkeypatch):
-    """Regression (review finding 5): a passing check on an invariant whose
-    falsifiability cannot be decided (acked \\subseteq sent) is reported as
-    INCONCLUSIVE with the reason — never as 'NO VIOLATION FOUND'."""
+def test_witness_gate_blocks_none_verdict(tmp_path, monkeypatch):
+    """Regression (falsifiability gate): a passing check whose invariant has
+    NO valid witness — TLC finds no violation from the witness state, across
+    all retries — is reported as INCONCLUSIVE with the reason, never as
+    'NO VIOLATION FOUND'. (Replaces the old static-classifier test: the
+    witness gate is the falsifiability gate now.)"""
     source = _write_source(tmp_path, ACK_SUBSET_SOURCE)
     runs_dir = tmp_path / "runs"
-    responses = [
-        json.dumps(ACK_SUBSET_MODEL),
-        VERIFY_ACCEPT,
-        json.dumps({
-            "tla": ACK_SUBSET_TLA,
-            "cfg": "SPECIFICATION Spec\nINVARIANT ack_subset\n",
-            "assumptions": [],
-        }),
-    ]
+    # acked \subseteq sent HOLDS in the witness state ({} \subseteq {}), so
+    # the witness never falsifies the invariant: every retry fails the gate.
+    spec_reply = json.dumps({
+        "tla": ACK_SUBSET_TLA,
+        "cfg": "SPECIFICATION Spec\nINVARIANT ack_subset\n",
+        "assumptions": [],
+        "witnesses": {"ack_subset": {"sent": [], "acked": []}},
+    })
+    responses = [json.dumps(ACK_SUBSET_MODEL), VERIFY_ACCEPT] + [spec_reply] * 2
+    # Cap the retry budget so the test stays fast (2 spec attempts = 4 TLC
+    # runs); the gate behaviour is identical at any budget.
+    import tracehound.pipeline as pipeline_mod
+    real_build_spec = pipeline_mod.build_spec
+    monkeypatch.setattr(
+        pipeline_mod, "build_spec",
+        lambda client, model, *args, **kw:
+            real_build_spec(client, model, *args, max_attempts=2, **kw),
+    )
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
         exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
@@ -341,7 +354,7 @@ def test_undecidable_falsifiability_blocks_none_verdict(tmp_path, monkeypatch):
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "INCONCLUSIVE" in report
     assert "NO VIOLATION FOUND" not in report
-    assert "falsifiability" in report
+    assert "witness" in report.lower()
 
 
 def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
@@ -350,7 +363,8 @@ def test_unconfirmed_run_on_fixed_code(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -435,7 +449,8 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -526,7 +541,8 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
         json.dumps({"merge": []}),  # semantic-merge call: no duplicates
         VERIFY_ACCEPT,  # non_negative
         VERIFY_ACCEPT,  # upper_bound
-        json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": []}),
+        json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": [],
+                    "witnesses": {"non_negative": {"x": 4}, "upper_bound": {"x": 4}}}),
         json.dumps(REPRO_TWO_INV),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -616,7 +632,8 @@ def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
         json.dumps({"merge": []}),  # semantic-merge call: no duplicates
         VERIFY_ACCEPT,                 # upper_seven: quote states the property
         VERIFY_REJECT_INVENTED,        # invented: quote does NOT state it
-        json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG, "assumptions": []}),
+        json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG, "assumptions": [],
+                    "witnesses": {"upper_seven": {"x": 4}, "invented": {"x": 4}}}),
         json.dumps(REPRO_MIXED),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -674,7 +691,8 @@ def test_inconclusive_run_on_vacuous_spec(tmp_path, monkeypatch):
     FOUND' — with the vacuity reasons in the report and pipeline.json."""
     source = _write_source(tmp_path, BUGGY_SOURCE)
     runs_dir = tmp_path / "runs"
-    spec_reply = json.dumps({"tla": VACUOUS_TLA, "cfg": VACUOUS_CFG, "assumptions": []})
+    spec_reply = json.dumps({"tla": VACUOUS_TLA, "cfg": VACUOUS_CFG, "assumptions": [],
+                             "witnesses": {"success_bound": {"x": 4, "y": 4}}})
     responses = [json.dumps(MODEL_JSON), VERIFY_ACCEPT] + [spec_reply] * 5
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -759,7 +777,8 @@ def test_cli_writes_html_report_and_index(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:

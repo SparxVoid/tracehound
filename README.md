@@ -92,10 +92,25 @@ containing a set) fails validation the same way.
 A model with **zero invariants** stops with
 **inconclusive**: the spec stage never invents an invariant to have
 something to check. Every invariant must also be able to be **false** in
-some state: provable tautologies ("x = x", "x <= x") are rejected at
-validation, and a passing check on an invariant whose falsifiability
-cannot be decided is reported as **inconclusive** with the reason — never
-as "no violation". The spec stage lists the **environment assumptions**
+some state, and that is now demonstrated, not classified statically: for
+every invariant the spec must carry a **witness** — a complete,
+type-correct assignment of every declared variable in which the invariant
+is FALSE — which the harness verifies with **TLC as an initial state**. A
+violation from the witness state makes the invariant falsifiable; a
+witness that does not falsify (or is not type-correct) is fed back for a
+retry, and when the retries are exhausted the run is reported
+**inconclusive** with the reason — never as "no violation". Provable
+tautologies ("x = x", "x <= x") are still rejected at validation, and a
+violated invariant needs no witness (the violation proves falsifiability).
+
+**"Eventually" claims are not safety invariants.** An invariant derived
+from an "eventually X" requirement must be expressed in the safety form
+"done or still pending" (a disjunction — at any state, each work item is
+done or still pending), or listed under **not checked**; the harness never
+accepts a requirement that work be complete in an arbitrary state. The
+report lists the not-checked claims next to the results.
+
+The spec stage lists the **environment assumptions**
 (explicit preconditions on acks, replies, timeouts) next to each
 counterexample trace, and logically identical invariants are merged before
 modeling, so one property is never reported twice.

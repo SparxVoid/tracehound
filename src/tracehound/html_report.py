@@ -312,6 +312,20 @@ def _trace_table(trace: list[dict]) -> list[str]:
     return lines
 
 
+_WITNESS_LABELS = {
+    "falsifiable": "falsifiable — witness verified by TLC",
+    "not_falsified": "NOT established — witness did not falsify",
+    "invalid": "NOT established — witness not type-correct",
+    "inconclusive": "inconclusive — no valid witness",
+    "not_needed": "not needed — invariant violated",
+}
+
+
+def _witness_label(w: dict) -> str:
+    """Short human label for one witness-gate verdict (html report)."""
+    return _WITNESS_LABELS.get(w.get("status"), str(w.get("status", "unknown")))
+
+
 def _spec_details(record: RunRecord) -> list[str]:
     artifacts = record.spec_artifacts
     lines = ["<details>", "<summary>TLA+ spec and TLC check</summary>"]
@@ -343,10 +357,14 @@ def _spec_details(record: RunRecord) -> list[str]:
         + "</p>"
     )
     results = getattr(artifacts, "invariant_results", None) or []
+    witnesses = {
+        w.get("name"): w
+        for w in (getattr(artifacts, "witness_results", None) or [])
+    }
     if results:
         lines.append(
             "<table><tr><th>invariant</th><th>TLC status</th>"
-            "<th>non-vacuous</th></tr>"
+            "<th>non-vacuous</th><th>falsifiability (witness gate)</th></tr>"
         )
         for r in results:
             status = str(r.get("status", ""))
@@ -357,11 +375,42 @@ def _spec_details(record: RunRecord) -> list[str]:
                 if r.get("vacuous")
                 else ("yes" if status.startswith(("pass", "violation")) else "-")
             )
+            w = witnesses.get(r.get("name"))
+            label = _witness_label(w) if isinstance(w, dict) else "no witness recorded"
             lines.append(
                 f"<tr><td><code>{_esc(r.get('name'))}</code></td>"
-                f"<td>{_esc(status)}</td><td>{vac}</td></tr>"
+                f"<td>{_esc(status)}</td><td>{vac}</td><td>{_esc(label)}</td></tr>"
             )
         lines.append("</table>")
+        unestablished = [
+            w for w in witnesses.values()
+            if w.get("status") not in ("falsifiable", "not_needed")
+        ]
+        if unestablished:
+            lines.append(
+                '<p class="section-note"><strong>Falsifiability NOT '
+                "established — a pass would prove nothing:</strong></p>"
+            )
+            lines.append(
+                "<ul>"
+                + "".join(
+                    f"<li><code>{_esc(str(w.get('name')))}</code>: "
+                    f"{_esc(str(w.get('detail', '')))}</li>"
+                    for w in unestablished
+                )
+                + "</ul>"
+            )
+    not_checked = getattr(artifacts, "not_checked", None) or []
+    if not_checked:
+        lines.append(
+            '<p class="section-note"><strong>Not checked — claims not '
+            "expressed as safety invariants:</strong></p>"
+        )
+        lines.append(
+            "<ul>"
+            + "".join(f"<li>{_esc(c)}</li>" for c in not_checked)
+            + "</ul>"
+        )
     vacuity_reasons = getattr(artifacts, "vacuity_reasons", None) or []
     if vacuity_reasons:
         if getattr(artifacts, "vacuous", False):

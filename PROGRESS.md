@@ -1164,6 +1164,69 @@ report.md on resume. Resume-dependent tests control the commit seam
 
 ---
 
+## Falsifiability gate: TLC-verified witnesses + eventually rule — fix/falsifiability, 2026-12-28 16:07 (Europe/Oslo) — verified, 172/172 tests
+
+Branch `fix/falsifiability` from `feat/eval-command`. André's two findings:
+
+1. **The static falsifiability classifier is no longer the gate.** For every
+   invariant the spec reply must carry a **witness**: a complete,
+   type-correct assignment of every declared VARIABLE in which the
+   invariant is FALSE (`"witnesses": {invariant: {var: value}}`). The
+   harness verifies each witness with **real TLC as an initial state**
+   (`_replace_init` swaps the Init definition; multi-line Init bodies are
+   handled by skipping to the next top-level definition): a violation from
+   the witness state = **falsifiable**. TLC reports an initial-state
+   violation as an error ("violated by the initial state") — that counts as
+   falsifiable, not as a type error. A witness that does not falsify, is not
+   type-correct, or times out is fed back for a retry; **no valid witness
+   after the retries = falsifiability inconclusive** — the artifacts carry
+   `witness_results` (falsifiable / not_falsified / invalid / inconclusive /
+   not_needed) and the pipeline turns the "none" verdict into inconclusive.
+   A violated invariant needs no witness (the violation proves
+   falsifiability empirically). Removed: `invariant_falsifiability`,
+   `_can_be_false`, `_comparison_depends_on_variable` and the dead
+   `_run_single`. Kept: **tautology rejection** at validation
+   (`_tautology_problems`). Interpretation note: "the model must give a
+   witness" is implemented at the SPEC stage (the witness is over the
+   generated spec's variables — "assigns every variable, type-correct" is
+   TLC vocabulary); flagged for André.
+2. **"Eventually" claims are not safety invariants.** An invariant whose
+   model description states an "eventually" claim must be expressed in the
+   safety form "done or still pending" (a top-level disjunction, e.g.
+   `\A m \in Sent : m \in Acked \/ m \in Pending`), or be absent from the
+   spec and listed in the new optional `not_checked` array (shown in the
+   report). A bare completion requirement ("work complete in an arbitrary
+   state") is rejected with that guidance. Model + spec prompts carry the
+   rule; `_eventually_gate` enforces it (exempt invariants may stay
+   undefined; all-not_checked models report inconclusive — nothing was
+   checked).
+
+Reports (md + html) now show a falsifiability column per invariant, the
+unestablished-witness reasons, and the not-checked claims.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+172 passed in 211.95s (0:03:31)
+```
+
+New regression tests (real TLC): witness falsifiable via TLC; witness that
+does not falsify → retried → inconclusive artifacts (never an exception);
+witness form validation (float / unknown+missing variables); eventually
+claim → bare form rejected with "done or still pending" guidance, disjunctive
+form passes the gate + witness verified; eventually claim listed under
+not_checked (real invariant still checked). Fixture churn: every spec
+fixture now carries witnesses (form-valid generic {var: 4} default in
+test_spec_stage's `_reply`; explicit falsifying witnesses where the gate
+runs); `test_undecidable_falsifiability_blocks_none_verdict` replaced by
+`test_witness_gate_blocks_none_verdict` (witness {} ⊆ {} does not falsify →
+retries exhaust → inconclusive). Mock server only; nothing tuned against
+eval/set1; verdict logic untouched (the gate only decides none-vs-inconclusive
+on clean passes).
+
+---
+
 
 
 

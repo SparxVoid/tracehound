@@ -29,7 +29,7 @@ from .model import (
     verify_invariants,
 )
 from .repro import ReproError, reproduce
-from .spec import SpecValidationError, build_spec, invariant_falsifiability
+from .spec import SpecValidationError, build_spec
 
 STAGE_MODEL = "model"
 STAGE_SPEC = "spec"
@@ -364,27 +364,31 @@ def run_pipeline(
                 "vacuity_reasons": artifacts.vacuity_reasons,
             }]
         else:
-            # Review finding 5: a "none" verdict additionally requires that
-            # every checked invariant CAN be false in some type-correct
-            # state. Tautologies never reach here (validation rejects
-            # them); when falsifiability cannot be decided, say so — never
-            # "no violation".
+            # Review finding 5 + the falsifiability gate: a "none" verdict
+            # additionally requires that every checked invariant was
+            # demonstrated falsifiable — a TLC-verified witness (a state in
+            # which the invariant is FALSE) exists for it. Tautologies never
+            # reach here (validation rejects them); when no valid witness
+            # survived the retries, say so — never "no violation".
+            witness_by_name = {
+                w.get("name"): w for w in (artifacts.witness_results or [])
+            }
             undecided: list[str] = []
             for r in artifacts.invariant_results:
                 fname = r.get("name")
                 if not fname:
                     continue
-                verdict = invariant_falsifiability(artifacts.tla, fname)
-                if verdict == "tautology":
-                    undecided.append(
-                        f"invariant '{fname}' is a tautology — it can never be "
-                        "false, so its pass proves nothing"
-                    )
-                elif verdict == "undecided":
+                w = witness_by_name.get(fname)
+                if w is None:
                     undecided.append(
                         f"could not establish that invariant '{fname}' can be "
-                        "false in some type-correct state — falsifiability is "
-                        "not decidable with the available tooling"
+                        "false in some type-correct state — no witness was "
+                        "verified for it"
+                    )
+                elif w.get("status") != "falsifiable":
+                    undecided.append(
+                        f"could not establish that invariant '{fname}' can be "
+                        f"false: {w.get('detail', 'no valid witness')}"
                     )
             if undecided:
                 findings = [{

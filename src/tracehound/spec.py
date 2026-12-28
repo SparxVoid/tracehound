@@ -52,7 +52,11 @@ into a TLA+ specification that TLC can model-check.
 Return ONLY a JSON object (no prose, no markdown fences) with exactly:
 
 { "tla": <complete TLA+ module as one string>, "cfg": <TLC config as one string>,
-  "assumptions": [<one string per environment-event precondition>, ...] }
+  "assumptions": [<one string per environment-event precondition>, ...],
+  "not_checked": [<claim not expressed as an invariant>, ...],
+  "witnesses": { "<invariant name>": { "<variable>": <value>, ... } } }
+
+"not_checked" is optional. "witnesses" is required — see the rules.
 
 Hard rules:
 - The module header must be exactly: {header}
@@ -71,6 +75,14 @@ Hard rules:
   into several actions, guard such an invariant so it applies only once the
   operation has completed or the system is quiescent (e.g.
   "phase = \"idle\" => property"), never on in-flight intermediate states.
+- An "eventually X" (liveness) claim is NOT a safety invariant. Never state
+  one as work that must be complete in an arbitrary state (e.g.
+  `\\A m \\in Sent : m \\in Acked` requires every message to be acked in
+  EVERY state, including intermediate ones — that is a false requirement).
+  Either express the claim in the safety form "done or still pending" — a
+  disjunction, e.g. `\\A m \\in Sent : m \\in Acked \\/ m \\in Pending` (at
+  any state, each work item is done or still pending) — or list the claim
+  under "not_checked" in your reply and do NOT define it as an invariant.
 - An invariant may not quantify over a set that is always empty (e.g.
   "\\A m \\in {} : ..."): such an invariant is vacuously true and fails
   validation. Quantify only over sets the model can actually populate.
@@ -123,6 +135,18 @@ Hard rules:
   when the affected action may fire — and list them in the "assumptions"
   array; never check them as invariants. An invariant states a property the
   code must guarantee, never a property the caller or environment promises.
+- Every invariant you define needs a WITNESS in "witnesses": a complete
+  assignment of every declared VARIABLE (each variable exactly once, no
+  extras) to type-correct values, in which the invariant is FALSE. The
+  harness checks each witness with TLC as an initial state: if the
+  invariant is violated from that state, it is falsifiable; a witness that
+  does not make the invariant false, or is not type-correct, is rejected
+  and you get feedback — fix it in your next reply. An invariant without a
+  valid witness cannot support a "no violation" verdict (falsifiability
+  stays inconclusive), so a passing check would prove nothing. Value
+  encoding: integers as numbers, booleans as true/false, strings as JSON
+  strings, sets as JSON arrays (empty array = the empty set), records as
+  JSON objects. No floats, no null.
 - Value flow between methods: when one action returns a value that another
   action accepts (e.g. send() returns a message id that ack(id) consumes),
   model the pending values explicitly as a set (e.g. Pending). The
@@ -196,6 +220,18 @@ class SpecArtifacts:
     # the run must be reported as inconclusive, never as "no violation".
     vacuous: bool = False
     vacuity_reasons: list[str] = field(default_factory=list)
+    # Falsifiability evidence (the witness gate): one entry per invariant —
+    # {name, status, detail}. status: "falsifiable" (TLC violated the
+    # invariant from the witness state) | "not_falsified" (the witness did
+    # not make it false) | "invalid" (not type-correct / bad witness) |
+    # "inconclusive" (no valid witness survived the retries) | "not_needed"
+    # (the invariant was violated by the main check — falsifiability is
+    # proven empirically, no witness needed).
+    witness_results: list[dict] = field(default_factory=list)
+    # Claims deliberately not expressed as safety invariants ("eventually"
+    # claims and the like), listed by the spec instead of being forced into
+    # a false requirement.
+    not_checked: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -211,6 +247,8 @@ class SpecArtifacts:
             "assumptions": list(self.assumptions),
             "vacuous": self.vacuous,
             "vacuity_reasons": list(self.vacuity_reasons),
+            "witness_results": [dict(w) for w in self.witness_results],
+            "not_checked": list(self.not_checked),
             "invariant_results": [
                 {
                     "name": r["name"],
@@ -251,10 +289,15 @@ def _validate_structure_head(payload: object, module_name: str) -> tuple[list[st
     return problems, tla, cfg
 
 
-def _validate_invariants(tla: str, cfg_lines: list[str], invariant_names: list[str]) -> tuple[list[str], list[str]]:
+def _validate_invariants(
+    tla: str, cfg_lines: list[str], invariant_names: list[str],
+    exempt: frozenset[str] | set[str] = frozenset(),
+) -> tuple[list[str], list[str]]:
     """Named-invariant rules: one operator per modeled invariant, one cfg
     line per operator. A combined 'Inv' hides which invariant TLC found
     violated, so the report could not name it — require separate names.
+    ``exempt`` names (eventually claims listed under 'not_checked') may
+    stay undefined — they are deliberately not checked.
     Returns (problems, defined_names)."""
     problems: list[str] = []
     defined: list[str] = []
@@ -264,6 +307,8 @@ def _validate_invariants(tla: str, cfg_lines: list[str], invariant_names: list[s
             defined.append(name)
         elif tla and re.search(rf"^{re.escape(sanitized)}\s*==", tla, re.M):
             defined.append(sanitized)
+        elif name in exempt:
+            continue  # listed as not checked — allowed to stay undefined
         else:
             problems.append(
                 f"tla must define the invariant '{name}' as its own operator "
@@ -314,10 +359,13 @@ _EMPTY_SET_QUANT_RE = re.compile(r"\\[AE][AE]?\s+\w+\s+\\in\s+\{\s*\}")
 def _invariant_body(tla: str, name: str) -> str | None:
     """Text of the ``name == ...`` operator definition (up to the next
     top-level definition or the module end). Heuristic: generated specs are
-    flat; a nested LET definition would truncate the body."""
+    flat; a nested LET definition would truncate the body. The lookahead
+    also recognizes parameterized definitions ('Send(id) ==') so a body is
+    never swallowed by a following parameterized operator."""
     for candidate in (name, re.sub(r"\W", "_", name)):
         m = re.search(
-            rf"^{re.escape(candidate)}\s*==(.*?)(?=^\w+\s*==|^====|\Z)", tla, re.M | re.S
+            rf"^{re.escape(candidate)}\s*==(.*?)(?=^\w+(?:\s*\([^)]*\))?\s*==|^====|\Z)",
+            tla, re.M | re.S
         )
         if m:
             return m.group(1)
@@ -824,64 +872,6 @@ def _bool_class(expr: str) -> str:
     return "unknown"
 
 
-def _comparison_depends_on_variable(expr: str) -> bool:
-    """True when a top-level arithmetic comparison's truth depends on a
-    variable's value (its linear difference has a nonzero coefficient)."""
-    e = _strip_outer_parens(_strip_comments(expr).strip())
-    for op in ("<=", ">=", "=", "#", "<", ">"):
-        parts = _split_top_level(e, op)
-        if parts is None:
-            continue
-        diff = _linear_diff(parts[0], parts[1])
-        if diff is None:
-            return False
-        return any(v != 0 for v in diff[0].values())
-    return False
-
-
-def _can_be_false(expr: str) -> bool:
-    """Sound structural evidence that ``expr`` can be false in some
-    type-correct state. True only when one of the rules below proves it;
-    False means "not established by these rules", NOT "provably never
-    false"."""
-    e = _strip_outer_parens(_strip_comments(expr).strip())
-    if not e:
-        return False
-    if e == "FALSE":
-        return True
-    if _bool_class(e) == "false":
-        return True  # false in every state, hence in some state
-    if e.startswith("~"):
-        return False  # ~A is false iff A is true — not decided here
-    parts = _split_top_level(e, "/\\")
-    if parts is not None:
-        # A conjunction is false as soon as one conjunct is false.
-        return any(_can_be_false(p) for p in parts)
-    return _comparison_depends_on_variable(e)
-
-
-def invariant_falsifiability(tla: str, name: str) -> str:
-    """Can the named invariant be false in some type-correct state?
-
-    Returns ``"falsifiable"``, ``"tautology"`` (provably true in every
-    state — can never be false) or ``"undecided"`` (these tools cannot
-    establish falsifiability; a passing check on such an invariant must
-    not be presented as "no violation" without saying so).
-    """
-    body = _invariant_body(tla, name)
-    if body is None:
-        return "undecided"
-    e = _strip_outer_parens(_strip_comments(body).strip())
-    cls = _bool_class(e)
-    if cls == "true":
-        return "tautology"
-    if cls == "false":
-        return "falsifiable"  # false in every state, hence in some state
-    if _can_be_false(e):
-        return "falsifiable"
-    return "undecided"
-
-
 def _tautology_problems(tla: str, invariant_names: list[str]) -> list[str]:
     """Invariants that are provably true in every state can never be
     violated: a TLC pass on them proves nothing (review finding 5).
@@ -902,28 +892,383 @@ def _tautology_problems(tla: str, invariant_names: list[str]) -> list[str]:
     return problems
 
 
+# --- falsifiability gate: TLC-verified witnesses ------------------------------
+#
+# A TLC "pass" only proves something when the invariant CAN be false. The
+# gate is no longer a static classifier: for every invariant the spec reply
+# must carry a WITNESS — a complete, type-correct assignment of every
+# declared VARIABLE in which the invariant is FALSE. The harness checks each
+# witness with TLC as an initial state (Init is replaced by the witness):
+# a violation from that state = falsifiable; a witness that does not falsify
+# (or is not type-correct) is fed back for a retry. No valid witness after
+# the retries = falsifiability inconclusive — the module is never reported
+# as clean on an invariant whose falsiness was never demonstrated.
+
+
+_EVENTUALLY_RE = re.compile(r"\beventually\b", re.IGNORECASE)
+
+
+def _eventually_gate(
+    tla: str, descriptions: dict[str, str], not_checked: list[str]
+) -> tuple[list[str], set[str]]:
+    """'Eventually' claims are not safety invariants: never require work to
+    be complete in an arbitrary state. For every modeled invariant whose
+    description states an 'eventually' claim:
+
+    - defined in the spec -> its body must be a top-level disjunction (the
+      'done or still pending' safety form, e.g. ``\\A m \\in Sent : m \\in
+      Acked \\/ m \\in Pending``); a bare completion requirement is rejected;
+    - not defined -> allowed only when the claim is listed in
+      'not_checked' (an entry mentioning the invariant name or the word
+      'eventually').
+
+    Returns (problems, exempt_names): exempt names may stay undefined
+    (listed as not checked) without the 'every invariant must be defined'
+    error."""
+    problems: list[str] = []
+    exempt: set[str] = set()
+    if not tla:
+        return problems, exempt
+    joined_nc = " ".join(not_checked).lower()
+    for name, description in descriptions.items():
+        if not _EVENTUALLY_RE.search(description or ""):
+            continue
+        body = _invariant_body(tla, name)
+        if body is not None:
+            if _split_top_level(body, "\\/") is None:
+                problems.append(
+                    f"invariant '{name}' comes from an 'eventually' claim — "
+                    "that is not a safety invariant: never require work to be "
+                    "complete in an arbitrary state. Express it in the 'done "
+                    "or still pending' form (a disjunction, e.g. \\A m \\in "
+                    "Sent : m \\in Acked \\/ m \\in Pending) or list the claim "
+                    "under 'not_checked' and do not define it as an invariant"
+                )
+        else:
+            if name.lower() in joined_nc or "eventually" in joined_nc:
+                exempt.add(name)
+            else:
+                problems.append(
+                    f"invariant '{name}' comes from an 'eventually' claim — "
+                    "that is not a safety invariant: never require work to be "
+                    "complete in an arbitrary state. Express it in the 'done "
+                    "or still pending' form (a disjunction) or list the claim "
+                    "under 'not_checked'"
+                )
+    return problems, exempt
+
+
+def _validate_not_checked(payload: object) -> tuple[list[str], list[str]]:
+    """The optional 'not_checked' list: claims deliberately not expressed
+    as safety invariants (eventually claims and the like). Returns
+    (problems, items)."""
+    if not isinstance(payload, dict):
+        return [], []
+    if "not_checked" not in payload:
+        return [], []
+    nc = payload["not_checked"]
+    if not isinstance(nc, list):
+        return ["'not_checked' must be a list of strings"], []
+    problems: list[str] = []
+    items: list[str] = []
+    for i, item in enumerate(nc):
+        if not isinstance(item, str) or not item.strip():
+            problems.append(f"'not_checked'[{i}] must be a non-empty string")
+        else:
+            items.append(item)
+    return problems, items
+
+
+def _render_witness_value(value: object, depth: int = 0) -> tuple[str | None, str | None]:
+    """One witness value -> (TLA+ literal, error). JSON encoding of TLA+
+    values: integers/booleans/strings are scalars, arrays are sets, objects
+    are records. Floats and null have no TLA+ counterpart."""
+    if depth > 4:
+        return None, "witness nesting is too deep (limit 4 levels)"
+    if isinstance(value, bool):  # before int: bool is an int subclass
+        return ("TRUE" if value else "FALSE"), None
+    if isinstance(value, int):
+        return str(value), None
+    if isinstance(value, float):
+        return None, "witness value is a float — TLA+ has no real numbers; use an integer"
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"', None
+    if value is None:
+        return None, "witness value is null — null is not a TLA+ value"
+    if isinstance(value, list):
+        items: list[str] = []
+        for i, item in enumerate(value):
+            lit, err = _render_witness_value(item, depth + 1)
+            if err:
+                return None, f"witness list element {i}: {err}"
+            items.append(lit)
+        return "{" + ", ".join(items) + "}", None  # empty list -> {} (empty set)
+    if isinstance(value, dict):
+        if not value:
+            return None, "witness record is empty — give the record at least one field"
+        fields: list[str] = []
+        for key, item in value.items():
+            lit, err = _render_witness_value(item, depth + 1)
+            if err:
+                return None, f"witness record field '{key}': {err}"
+            field = key if re.fullmatch(r"[A-Za-z_]\w*", key) else f'"{key}"'
+            fields.append(f"{field} |-> {lit}")
+        return "[ " + ", ".join(fields) + " ]", None
+    return None, f"witness value of type {type(value).__name__} is not encodable"
+
+
+def _witness_problems(payload: object, tla: str, defined_names: list[str]) -> list[str]:
+    """Form validation of the witness map: an entry per defined invariant,
+    assigning exactly the declared VARIABLES to encodable values. Whether
+    the witness actually falsifies the invariant is decided by TLC
+    (_run_witness_checks), not here."""
+    problems: list[str] = []
+    if not isinstance(payload, dict):
+        return problems
+    if "witnesses" not in payload:
+        return [
+            "reply must include 'witnesses': for every invariant, a complete "
+            "assignment of every declared VARIABLE (type-correct values) in "
+            "which the invariant is FALSE — the harness checks each witness "
+            "with TLC as an initial state"
+        ]
+    witnesses = payload["witnesses"]
+    if not isinstance(witnesses, dict):
+        return ["'witnesses' must be an object mapping invariant name -> state assignment"]
+    if not tla or not defined_names:
+        return problems
+    declared = _declared_variables(tla)
+    for name in defined_names:
+        entry = witnesses.get(name)
+        if entry is None:
+            problems.append(
+                f"'witnesses' has no entry for invariant '{name}' — every "
+                "invariant needs a witness: a type-correct assignment of "
+                "every declared variable in which the invariant is FALSE"
+            )
+            continue
+        if not isinstance(entry, dict):
+            problems.append(
+                f"witness for '{name}' must be an object assigning every "
+                "declared variable"
+            )
+            continue
+        extra = sorted(set(entry) - declared)
+        missing = sorted(declared - set(entry))
+        if extra:
+            problems.append(
+                f"witness for '{name}' assigns unknown variable(s) {extra} — "
+                f"it must assign exactly the declared VARIABLES {sorted(declared)}"
+            )
+        if missing:
+            problems.append(
+                f"witness for '{name}' is missing variable(s) {missing} — it "
+                "must assign every declared variable"
+            )
+        for var in sorted(set(entry) & declared):
+            _lit, err = _render_witness_value(entry[var])
+            if err:
+                problems.append(f"witness for '{name}' variable '{var}': {err}")
+    return problems
+
+
+def _witness_init_expr(literals: dict[str, str]) -> str:
+    """Conjunction 'v1 = l1 /\\ v2 = l2' for the witness initial state."""
+    parts = [f"{var} = {lit}" for var, lit in literals.items()]
+    if len(parts) == 1:
+        return parts[0]
+    return "/\\ " + " /\\ ".join(parts)
+
+
+# The next top-level definition (optionally parameterized), module end, or
+# a following top-level construct — the witness Init replacement stops here.
+_NEXT_DEF_RE = re.compile(
+    r"^(?:[A-Za-z_]\w*(?:\s*\([^)]*\))?)\s*=="
+    r"|^====|^THEOREM\b|^ASSUME\b|^VARIABLES?\b"
+    r"|^SPECIFICATION\b|^INSTANCES\b|^MODULE\b",
+    re.M,
+)
+
+
+def _replace_init(tla: str, init_expr: str) -> str | None:
+    """Replace the Init definition with the witness state. The original
+    definition body (possibly multi-line) is dropped up to the next
+    top-level definition or module end. None when the spec has no Init."""
+    m = re.search(r"^Init\s*==", tla, re.M)
+    if not m:
+        return None
+    rest = tla[m.end():]
+    stop = _NEXT_DEF_RE.search(rest)
+    end = m.end() + (stop.start() if stop else len(rest))
+    # The trailing newline keeps the next definition on its own line: the
+    # replaced span ends exactly where the next definition begins.
+    return tla[:m.start()] + f"Init == {init_expr}\n" + tla[end:]
+
+
+def _not_needed_witnesses(names: list[str]) -> list[dict]:
+    return [
+        {
+            "name": n,
+            "status": "not_needed",
+            "detail": "the invariant was violated by the main check — "
+            "falsifiability is proven empirically, no witness needed",
+        }
+        for n in names
+    ]
+
+
+def _run_witness_checks(
+    tla: str,
+    defined_names: list[str],
+    witnesses: dict,
+    module_name: str,
+    tlc_timeout: float,
+    jar: str | Path | None,
+    java: str | None,
+) -> tuple[list[dict], list[str]]:
+    """Falsifiability gate: verify every invariant's witness with real TLC —
+    the witness state becomes the spec's initial state (Init replaced).
+
+    violation from the witness state -> falsifiable; pass (no violation) ->
+    the witness does not falsify; error -> not type-correct; timeout ->
+    inconclusive. Returns (witness_results, problems): problems drive the
+    feedback loop; an exhausted retry budget leaves the results as they
+    are (falsifiability inconclusive), it is not a spec error."""
+    results: list[dict] = []
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="tracehound-witness-") as tmp:
+        for name in defined_names:
+            assignment = witnesses.get(name)
+            if not isinstance(assignment, dict):
+                results.append({
+                    "name": name,
+                    "status": "invalid",
+                    "detail": "no witness assignment for this invariant",
+                })
+                problems.append(
+                    f"'witnesses' has no usable entry for invariant '{name}'"
+                )
+                continue
+            literals: dict[str, str] = {}
+            render_error = ""
+            for var, val in assignment.items():
+                lit, err = _render_witness_value(val)
+                if err:
+                    render_error = f"variable '{var}': {err}"
+                    break
+                literals[var] = lit
+            if render_error:
+                results.append({
+                    "name": name, "status": "invalid",
+                    "detail": f"witness {render_error}",
+                })
+                problems.append(f"witness for '{name}' is not valid: {render_error}")
+                continue
+            init_expr = _witness_init_expr(literals)
+            witness_tla = _replace_init(tla, init_expr)
+            if witness_tla is None:
+                results.append({
+                    "name": name, "status": "invalid",
+                    "detail": "the spec defines no 'Init' operator to replace "
+                    "with the witness state",
+                })
+                problems.append(
+                    f"witness for '{name}' could not be applied: the spec "
+                    "defines no 'Init' operator"
+                )
+                continue
+            work = Path(tmp) / re.sub(r"\W", "_", name)
+            work.mkdir()
+            (work / f"{module_name}.tla").write_text(witness_tla, encoding="utf-8")
+            (work / f"{module_name}.cfg").write_text(
+                f"SPECIFICATION Spec\nINVARIANT {name}\n", encoding="utf-8"
+            )
+            result = run_tlc(
+                work, module_name, jar=jar, java=java, timeout=tlc_timeout,
+                workdir=work, coverage=False,
+            )
+            if result.status == "violation" or (
+                result.status == "error"
+                and "violated by the initial state" in (result.output or "")
+            ):
+                # TLC reports an initial-state violation as an error (no
+                # trace to show) — either way the witness falsifies the
+                # invariant: falsifiable.
+                results.append({
+                    "name": name, "status": "falsifiable",
+                    "detail": "TLC reported the invariant violated from the "
+                    "witness state — the invariant can be false",
+                })
+            elif result.status == "pass":
+                results.append({
+                    "name": name, "status": "not_falsified",
+                    "detail": "TLC found no violation from the witness state — "
+                    "the witness does not make the invariant FALSE",
+                })
+                problems.append(
+                    f"witness for '{name}' does not make the invariant false: "
+                    "TLC checked the invariant from that state and found no "
+                    "violation — provide a type-correct state in which the "
+                    "invariant is FALSE"
+                )
+            elif result.status == "timeout":
+                results.append({
+                    "name": name, "status": "inconclusive",
+                    "detail": "the witness check timed out",
+                })
+                problems.append(
+                    f"witness check for '{name}' timed out — reduce the state "
+                    "space or simplify the witness"
+                )
+            else:
+                excerpt = "; ".join(result.errors[:3]) if result.errors else (
+                    f"TLC status {result.status}"
+                )
+                results.append({
+                    "name": name, "status": "invalid",
+                    "detail": f"the witness state is not type-correct: {excerpt}",
+                })
+                problems.append(
+                    f"witness for '{name}' is not type-correct (TLC reported: "
+                    f"{excerpt}) — every witness value must fit the variable's "
+                    "type"
+                )
+    return results, problems
+
+
 def _validate_structure(
     payload: object,
     module_name: str,
     invariant_names: list[str],
     source_constants: dict[str, int] | None = None,
+    model_descriptions: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Structural checks before TLC runs. Returns (problems, defined_names):
     ``defined_names`` lists the invariant operator names actually present in
     the tla (raw model name when valid, else the sanitized variant).
     ``source_constants`` (when given) enables the constant-fidelity check:
-    same-named integer constants must agree with the analyzed source."""
+    same-named integer constants must agree with the analyzed source.
+    ``model_descriptions`` (name -> description) enables the eventually
+    gate: invariants from 'eventually' claims must be safety invariants."""
     problems, tla, cfg = _validate_structure_head(payload, module_name)
     if problems and not isinstance(payload, dict):
         return problems, []
     cfg_lines = [ln.strip() for ln in cfg.splitlines()]
-    inv_problems, defined = _validate_invariants(tla, cfg_lines, invariant_names)
+    nc_problems, not_checked = _validate_not_checked(payload)
+    problems = problems + nc_problems
+    eventually_problems, exempt = _eventually_gate(
+        tla, model_descriptions or {}, not_checked
+    )
+    problems = problems + eventually_problems
+    inv_problems, defined = _validate_invariants(tla, cfg_lines, invariant_names, exempt)
     problems = problems + inv_problems
     problems = problems + _validate_assumptions(payload)
     problems = problems + _empty_set_invariant_problems(tla, invariant_names)
     problems = problems + _tautology_problems(tla, invariant_names)
     problems = problems + _set_in_set_quant_problems(tla)
     problems = problems + _constant_mismatch_problems(tla, source_constants or {})
+    problems = problems + _witness_problems(payload, tla, defined)
     return problems, defined
 
 
@@ -1062,6 +1407,24 @@ def build_spec(
     failed attempts — except when the only obstacle was vacuity, in which
     case the artifacts report ``inconclusive`` (never "no violation").
 
+    Falsifiability gate (replaces the old static classifier): a clean pass
+    is only returned when every invariant's WITNESS — a complete,
+    type-correct assignment of every declared variable in which the
+    invariant is FALSE — was verified with TLC as an initial state (Init
+    replaced by the witness). A violation from the witness state makes the
+    invariant falsifiable; a witness that does not falsify (or is not
+    type-correct) is fed back for a retry. When the retries are exhausted
+    with the witness gate as the only obstacle, the artifacts report
+    falsifiability as inconclusive (``witness_results``) — never "no
+    violation", and never an exception. A violated invariant needs no
+    witness: the violation proves falsifiability empirically.
+
+    "Eventually" claims are not safety invariants: an invariant whose
+    model description states an 'eventually' claim must be expressed in
+    the 'done or still pending' form (a disjunction), or listed under
+    'not_checked' — never as work that must be complete in an arbitrary
+    state (see _eventually_gate).
+
     A model with zero invariants stops immediately with ``inconclusive``
     (review finding 4): there is nothing to model-check, and the spec
     stage never invents an invariant to have something to check.
@@ -1097,7 +1460,13 @@ def build_spec(
     tlc_output = ""
     tla = cfg = ""
     assumptions: list[str] = []
+    not_checked: list[str] = []
     last_results: list[dict] = []
+    # Witness-gate state for the exhausted-retries path: the spec itself
+    # validated and checked clean, but falsifiability was never established.
+    witness_exhausted = False
+    last_witness_results: list[dict] = []
+    last_not_checked: list[str] = []
 
     for attempt in range(1, max_attempts + 1):
         reply = client.chat(messages, temperature=0.0, purpose="spec")
@@ -1113,24 +1482,65 @@ def build_spec(
                 module_name,
                 [inv.name for inv in model.invariants],
                 source_constants,
+                model_descriptions={inv.name: inv.description for inv in model.invariants},
             )
             vacuity = []
             if not problems:
                 tla, cfg = payload["tla"], payload["cfg"]
                 raw_assumptions = payload.get("assumptions") or []
                 assumptions = [str(a) for a in raw_assumptions if isinstance(a, str)]
-                if defined_names:
-                    problems, vacuity, results, tlc_output = _run_per_invariant(
-                        tla, defined_names, module_name, tlc_timeout, jar, java
+                raw_not_checked = payload.get("not_checked") or []
+                not_checked = [str(c) for c in raw_not_checked if isinstance(c, str)]
+                if not defined_names:
+                    # Every modeled invariant was listed under 'not_checked'
+                    # (eventually claims and the like): nothing was
+                    # model-checked — never "no violation".
+                    return _artifacts(
+                        module_name, tla, cfg, attempt, [], assumptions,
+                        not_checked=not_checked,
+                        vacuity_reasons=[
+                            "every modeled invariant was listed under "
+                            "'not_checked' — no invariant was model-checked"
+                        ],
+                        inconclusive=True,
                     )
-                else:
-                    problems, vacuity, results, tlc_output = _run_single(
-                        tla, cfg, module_name, tlc_timeout, jar, java
-                    )
+                problems, vacuity, results, tlc_output = _run_per_invariant(
+                    tla, defined_names, module_name, tlc_timeout, jar, java
+                )
                 last_results = results
                 if not problems and not vacuity:
-                    return _artifacts(module_name, tla, cfg, attempt, results, assumptions)
-                if not problems and vacuity:
+                    has_violation = any(r["status"] == "violation" for r in results)
+                    if has_violation:
+                        # A real violation stands — falsifiability is proven
+                        # empirically; the witness gate is moot.
+                        return _artifacts(
+                            module_name, tla, cfg, attempt, results, assumptions,
+                            witness_results=_not_needed_witnesses(defined_names),
+                            not_checked=not_checked,
+                        )
+                    # Clean pass — falsifiability gate: every invariant needs
+                    # a TLC-verified witness (the witness state as initial
+                    # state), or "no violation" would prove nothing.
+                    witness_results, witness_problems = _run_witness_checks(
+                        tla, defined_names, payload.get("witnesses") or {},
+                        module_name, tlc_timeout, jar, java,
+                    )
+                    if not witness_problems:
+                        return _artifacts(
+                            module_name, tla, cfg, attempt, results, assumptions,
+                            witness_results=witness_results, not_checked=not_checked,
+                        )
+                    if attempt < max_attempts:
+                        problems = witness_problems
+                    else:
+                        # Retries exhausted with the witness gate as the only
+                        # obstacle: the spec is fine — report falsifiability
+                        # as inconclusive, never raise, never "no violation".
+                        witness_exhausted = True
+                        last_witness_results = witness_results
+                        last_not_checked = not_checked
+                        break
+                elif not problems and vacuity:
                     has_violation = any(r["status"] == "violation" for r in results)
                     if has_violation:
                         # A real violation stands; note the vacuous passes
@@ -1138,6 +1548,8 @@ def build_spec(
                         return _artifacts(
                             module_name, tla, cfg, attempt, results, assumptions,
                             vacuous=True, vacuity_reasons=vacuity,
+                            witness_results=_not_needed_witnesses(defined_names),
+                            not_checked=not_checked,
                         )
         if attempt < max_attempts:
             feedback_problems = problems or vacuity
@@ -1151,6 +1563,13 @@ def build_spec(
                     ).replace("{tlc_output}", tlc_output or "(no TLC output)"),
                 },
             ]
+    if witness_exhausted:
+        # The spec validated and checked clean; only falsifiability is
+        # unestablished (no valid witness survived the retries).
+        return _artifacts(
+            module_name, tla, cfg, max_attempts, last_results, assumptions,
+            witness_results=last_witness_results, not_checked=last_not_checked,
+        )
     if vacuity and not problems:
         # Attempts exhausted, but the only obstacle to a verdict was
         # vacuity: report inconclusive — never "no violation".
@@ -1236,30 +1655,6 @@ def _run_per_invariant(
     return problems, vacuity, results, feedback
 
 
-def _run_single(
-    tla: str,
-    cfg: str,
-    module_name: str,
-    tlc_timeout: float,
-    jar: str | Path | None,
-    java: str | None,
-) -> tuple[list[str], list[str], list[dict], str]:
-    """Fallback for models without named invariants: one run with the given cfg."""
-    with tempfile.TemporaryDirectory(prefix="tracehound-spec-") as tmp:
-        work = Path(tmp)
-        (work / f"{module_name}.tla").write_text(tla, encoding="utf-8")
-        (work / f"{module_name}.cfg").write_text(cfg, encoding="utf-8")
-        result = run_tlc(
-            work, module_name, jar=jar, java=java, timeout=tlc_timeout,
-            workdir=work, coverage=True,
-        )
-    vacuity = _vacuity_problems(result, tla)
-    results = [_result_dict(None, result, vacuity)]
-    problems = _classify_tlc_result(result)
-    feedback = _feedback_text(result) if problems else ""
-    return problems, vacuity, results, feedback
-
-
 def _artifacts(
     module_name: str,
     tla: str,
@@ -1271,6 +1666,8 @@ def _artifacts(
     vacuous: bool = False,
     vacuity_reasons: list[str] | None = None,
     inconclusive: bool = False,
+    witness_results: list[dict] | None = None,
+    not_checked: list[str] | None = None,
 ) -> SpecArtifacts:
     """Build SpecArtifacts; compat fields describe the first violation (or
     the single run), ``invariant_results`` carries every per-invariant run.
@@ -1288,6 +1685,8 @@ def _artifacts(
         assumptions=list(assumptions or []),
         vacuous=vacuous,
         vacuity_reasons=list(vacuity_reasons or []),
+        witness_results=list(witness_results or []),
+        not_checked=list(not_checked or []),
         tlc_status="inconclusive" if inconclusive else (primary["status"] if primary else None),
         tlc_exit_code=None if inconclusive else (primary["exit_code"] if primary else None),
         tlc_invariant=None if inconclusive else (primary["invariant"] if primary else None),

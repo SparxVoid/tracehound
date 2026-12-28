@@ -146,12 +146,14 @@ def test_eval_classifies_runs_and_writes_summaries(tmp_path, monkeypatch):
         # buggy_mod: confirmed (violating spec + reproduction)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
         # correct_mod: spec passes -> no repro call
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 6}}}),
         # noinv_mod: zero invariants -> inconclusive, model call only
         json.dumps(NOINV_MODEL),
     ]
@@ -204,12 +206,14 @@ def test_eval_repeat_shows_disagreement(tmp_path, monkeypatch):
         # run 1: confirmed
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
         # run 2: none (passing spec)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 6}}}),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -256,12 +260,14 @@ def test_eval_failing_module_does_not_stop_the_rest(tmp_path, monkeypatch):
         # alpha_mod: confirmed
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
         # zeta_mod: spec passes
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 6}}}),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -293,12 +299,14 @@ def test_eval_resume_skips_finished_runs(tmp_path, monkeypatch):
         # first eval: one run (4 calls)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
         # after the content change, --resume re-runs the module (4 calls)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -389,7 +397,8 @@ def test_eval_resume_does_not_reuse_failed_runs(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -414,11 +423,13 @@ def test_eval_summary_links_all_exist(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 6}}}),
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -454,7 +465,8 @@ def test_eval_resume_recreates_missing_report_pages(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:
@@ -489,7 +501,8 @@ def test_eval_correct_module_unconfirmed_is_unconfirmed_signal(
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         # the check evaluates TRUE -> unconfirmed (TLC violation, repro
         # disproves it on the original code)
         json.dumps({"steps": REPRO_PLAN["steps"], "check": "r1"}),
@@ -510,7 +523,8 @@ def test_eval_false_alarm_shows_check_and_steps(tmp_path, monkeypatch):
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         # The TLC trace has 4 actions, so the plan needs 4 steps. On the
         # CORRECT code send 4 fails, so this check evaluates FALSE ->
         # confirmed on a correct module -> false alarm (the wrong-check
@@ -550,7 +564,8 @@ def test_eval_resume_blocked_when_src_dirty_or_commit_unknown(
     responses = [
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
-        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ] * 2  # two fresh runs if reuse is blocked
 

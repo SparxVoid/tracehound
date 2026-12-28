@@ -116,6 +116,22 @@ def _grounding_section(record: RunRecord) -> str:
     return "\n".join(lines)
 
 
+_WITNESS_LABELS = {
+    "falsifiable": "falsifiable — witness verified by TLC",
+    "not_falsified": "NOT established — witness did not falsify",
+    "invalid": "NOT established — witness not type-correct",
+    "inconclusive": "inconclusive — no valid witness",
+    "not_needed": "not needed — invariant violated",
+}
+
+
+def _witness_label(w: dict | None) -> str:
+    """Short human label for one witness-gate verdict."""
+    if not w:
+        return "no witness recorded"
+    return _WITNESS_LABELS.get(w.get("status"), str(w.get("status", "unknown")))
+
+
 def _spec_section(record: RunRecord) -> str:
     stage = record.stages.get("spec", {})
     artifacts = record.spec_artifacts
@@ -130,21 +146,42 @@ def _spec_section(record: RunRecord) -> str:
         return "\n".join(lines)
     lines.append(f"- generation attempts: {artifacts.attempts}")
     results = getattr(artifacts, "invariant_results", None) or []
+    witnesses = {
+        w.get("name"): w
+        for w in (getattr(artifacts, "witness_results", None) or [])
+    }
     if results:
         lines.append("- TLC runs (one per invariant, so no violation can hide another):")
         lines.append("")
-        lines.append("| invariant | TLC status | non-vacuous |")
-        lines.append("|---|---|---|")
+        lines.append("| invariant | TLC status | non-vacuous | falsifiability (witness gate) |")
+        lines.append("|---|---|---|---|")
         for r in results:
             status = r["status"]
             if r.get("vacuous"):
                 status += " (vacuous — inconclusive)"
             vac = "no" if r.get("vacuous") else ("yes" if status.startswith(("pass", "violation")) else "-")
-            lines.append(f"| {r['name']} | {status} | {vac} |")
+            lines.append(f"| {r['name']} | {status} | {vac} | {_witness_label(witnesses.get(r['name']))} |")
         lines.append("")
+        unestablished = [
+            w for w in witnesses.values()
+            if w.get("status") not in ("falsifiable", "not_needed")
+        ]
+        if unestablished:
+            lines.append("**Falsifiability NOT established — a pass would prove nothing:**")
+            lines.append("")
+            for w in unestablished:
+                lines.append(f"- `{w.get('name')}`: {w.get('detail', '')}")
+            lines.append("")
     else:
         lines.append(f"- TLC result: **{artifacts.tlc_status}**"
                      + (f" (invariant `{artifacts.tlc_invariant}`)" if artifacts.tlc_invariant else ""))
+        lines.append("")
+    not_checked = getattr(artifacts, "not_checked", None) or []
+    if not_checked:
+        lines.append("**Not checked — claims not expressed as safety invariants:**")
+        lines.append("")
+        for claim in not_checked:
+            lines.append(f"- {claim}")
         lines.append("")
     vacuity_reasons = getattr(artifacts, "vacuity_reasons", None) or []
     if vacuity_reasons:

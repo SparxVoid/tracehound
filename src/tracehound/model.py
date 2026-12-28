@@ -57,6 +57,13 @@ Rules:
   arbitrarily"), external behavior — are assumptions, not requirements the
   code guarantees. Never state them as invariants; describe them in the
   affected event's description or in "notes" instead.
+- An "eventually X" (liveness) claim is not a safety invariant: never state
+  one as an invariant that must hold in an arbitrary state ("every message
+  is eventually acked" does NOT mean "every message is acked at every
+  moment"). If a requirement is an "eventually" claim, either phrase it as
+  the safety property "done or still pending" (a disjunction — at any
+  state, each work item is done or still pending) or record it in "notes"
+  as not checked; do not force it into a completion requirement.
 - Do not invent behavior that is not in the code. If something is ambiguous,
   cite what you see and mention the ambiguity in "notes".
 - Keep descriptions to one or two sentences.

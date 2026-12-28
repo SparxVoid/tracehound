@@ -138,7 +138,12 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
                         "an Ack only arrives for a message that was previously "
                         "sent and is not yet acknowledged (Ack is guarded by the "
                         "buffer state, never spontaneous)",
-                    ]}),
+                    ],
+                    # The demo invariant is violated by the known bug, so the
+                    # violation stands and the witness gate is moot; this
+                    # witness only has to be form-valid.
+                    "witnesses": {"acked_not_pending": {
+                        "buffer": [], "acked": ["a"], "retries": 4}}}),
         json.dumps(REPRO_PLAN),
     ]
     with MockLLMServer(responses=responses) as srv:

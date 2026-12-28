@@ -7,6 +7,7 @@ every "valid spec" in these tests is verified by actual model checking.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -81,11 +82,26 @@ def _client(base_url: str) -> LLMClient:
     return LLMClient(base_url=base_url, model="mock-model", api_key="***", retry_backoff_s=0.01)
 
 
-def _reply(tla: str, cfg: str = VALID_CFG, assumptions: list | None = None) -> str:
+def _reply(
+    tla: str,
+    cfg: str = VALID_CFG,
+    assumptions: list | None = None,
+    witnesses: dict | None = None,
+) -> str:
+    if witnesses is None:
+        # Form-valid generic witness: every declared variable gets 4. Specs
+        # that reach the witness gate (a clean pass) need an explicit
+        # falsifying witness at the call site; validation-failing and
+        # violating specs never reach the gate.
+        m = re.search(r"^VARIABLES?\s+(.+)$", tla, re.M)
+        declared = [v.strip() for v in m.group(1).replace(",", " ").split()] if m else []
+        names = re.findall(r"^INVARIANT\s+(\S+)", cfg, re.M)
+        witnesses = {n: {v: 4 for v in declared} for n in names}
     return json.dumps({
         "tla": tla,
         "cfg": cfg,
         "assumptions": assumptions if assumptions is not None else [],
+        "witnesses": witnesses,
     })
 
 
@@ -331,7 +347,16 @@ def test_two_step_guarded_spec_passes():
     with MockLLMServer(responses=[_reply(UNGUARDED_TLA, GUARDED_CFG)]) as srv:
         unguarded = build_spec(_client(srv.base_url), TWO_STEP_MODEL, jar=JAR)
     assert unguarded.tlc_status == "violation"
-    with MockLLMServer(responses=[_reply(GUARDED_TLA, GUARDED_CFG)]) as srv:
+    # The guarded invariant passes the main check; the witness gate needs a
+    # state that falsifies it: phase "idle" with y < x.
+    with MockLLMServer(
+        responses=[
+            _reply(
+                GUARDED_TLA, GUARDED_CFG,
+                witnesses={"y_gte_x": {"x": 5, "y": 0, "phase": "idle"}},
+            )
+        ]
+    ) as srv:
         guarded = build_spec(_client(srv.base_url), TWO_STEP_MODEL, jar=JAR)
     assert guarded.tlc_status == "pass"
 
@@ -408,14 +433,20 @@ def test_assumptions_required_validated_and_carried():
     """The spec reply must carry 'assumptions' (the explicit preconditions
     on environment events); shape problems are fed back, valid ones reach
     the artifacts (the report prints them next to each trace)."""
-    no_assumptions = json.dumps({"tla": VALID_TLA, "cfg": VALID_CFG})
+    no_assumptions = json.dumps({
+        "tla": VALID_TLA, "cfg": VALID_CFG,
+        "witnesses": {"bounded": {"retries": 4}},
+    })
     with MockLLMServer(responses=[no_assumptions, _reply(VALID_TLA)]) as srv:
         artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
     assert artifacts.attempts == 2
     feedback = srv.requests[1]["body"]["messages"][-1]["content"]
     assert "assumptions" in feedback
 
-    malformed = json.dumps({"tla": VALID_TLA, "cfg": VALID_CFG, "assumptions": ["ok", 5]})
+    malformed = json.dumps({
+        "tla": VALID_TLA, "cfg": VALID_CFG, "assumptions": ["ok", 5],
+        "witnesses": {"bounded": {"retries": 4}},
+    })
     with MockLLMServer(responses=[malformed, _reply(VALID_TLA)]) as srv:
         build_spec(_client(srv.base_url), MODEL, jar=JAR)
     feedback = srv.requests[1]["body"]["messages"][-1]["content"]
@@ -425,6 +456,7 @@ def test_assumptions_required_validated_and_carried():
         "tla": VALID_TLA,
         "cfg": VALID_CFG,
         "assumptions": ["a retry only happens after a send was attempted"],
+        "witnesses": {"bounded": {"retries": 4}},
     })
     with MockLLMServer(responses=[with_assumptions]) as srv:
         artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
@@ -557,7 +589,16 @@ def test_ack_guarded_by_pending_set_passes_real_tlc():
     with MockLLMServer(responses=[_reply(UNGUARDED_ACK_TLA, PENDING_CFG)]) as srv:
         unguarded = build_spec(_client(srv.base_url), PENDING_MODEL, jar=JAR)
     assert unguarded.tlc_status == "violation"
-    with MockLLMServer(responses=[_reply(PENDING_ACK_TLA, PENDING_CFG)]) as srv:
+    # The guarded spec passes; the witness gate needs a state that falsifies
+    # acked \subseteq sent: an acked id that was never sent.
+    with MockLLMServer(
+        responses=[
+            _reply(
+                PENDING_ACK_TLA, PENDING_CFG,
+                witnesses={"ack_only_for_sent": {"sent": [1], "pending": [], "acked": [1, 2]}},
+            )
+        ]
+    ) as srv:
         pending = build_spec(_client(srv.base_url), PENDING_MODEL, jar=JAR)
     assert pending.tlc_status == "pass"
     assert pending.vacuous is False
@@ -622,10 +663,11 @@ def test_tautological_invariant_rejected_with_feedback():
 
 def test_bool_classifier_decides_common_shapes_and_stays_honest():
     """Unit level: provable tautologies/contradictions are decided;
-    everything else stays 'unknown' — never guessed. A 'pass' on a
-    tautology proves nothing, and falsifiability that cannot be decided
-    must be reported as such, never as 'no violation'."""
-    from tracehound.spec import _bool_class, invariant_falsifiability
+    everything else stays 'unknown' — never guessed. The static classifier
+    is no longer the falsifiability gate (TLC-verified witnesses are), but
+    tautology REJECTION at validation is kept: a tautology can never be
+    violated, so its pass would prove nothing."""
+    from tracehound.spec import _bool_class, _tautology_problems
 
     # provable tautologies (can never be false)
     assert _bool_class("retries = retries") == "true"
@@ -643,9 +685,195 @@ def test_bool_classifier_decides_common_shapes_and_stays_honest():
     assert _bool_class("retries <= 3") == "unknown"
     assert _bool_class("acked \\subseteq sent") == "unknown"
     assert _bool_class("\\A m \\in S : m \\in T") == "unknown"
-    # falsifiability verdicts on real spec bodies
-    assert invariant_falsifiability(VALID_TLA, "bounded") == "falsifiable"
-    assert invariant_falsifiability(TAUTOLOGY_TLA, "bounded") == "tautology"
+    # tautology rejection at validation is kept
+    tauto = _tautology_problems(TAUTOLOGY_TLA, ["bounded"])
+    assert tauto and "tautology" in tauto[0]
+    assert _tautology_problems(VALID_TLA, ["bounded"]) == []
+
+
+# --- regression (falsifiability gate): TLC-verified witnesses ----------------
+
+
+def test_witness_verified_by_real_tlc_is_falsifiable():
+    """The gate's positive path, explicitly: a witness that makes the
+    invariant false is verified with real TLC (the witness state becomes the
+    initial state) and recorded as falsifiable."""
+    with MockLLMServer(
+        responses=[_reply(VALID_TLA, witnesses={"bounded": {"retries": 4}})]
+    ) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.tlc_status == "pass"
+    assert len(artifacts.witness_results) == 1
+    w = artifacts.witness_results[0]
+    assert w["name"] == "bounded"
+    assert w["status"] == "falsifiable"
+    assert "witness" in w["detail"]
+
+
+def test_witness_that_does_not_falsify_is_retried_then_inconclusive():
+    """A witness that does not make the invariant false proves nothing: the
+    gate retries it; when the retries are exhausted the artifacts report
+    falsifiability as inconclusive — never 'no violation', never an
+    exception (the spec itself is fine)."""
+    # retries = 0 keeps 'retries <= 3' TRUE — the witness never falsifies.
+    bad_witness = _reply(VALID_TLA, witnesses={"bounded": {"retries": 0}})
+    with MockLLMServer(responses=[bad_witness] * 2) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, max_attempts=2
+        )
+    assert artifacts.tlc_status == "pass"  # the check itself passed
+    assert artifacts.vacuous is False
+    assert artifacts.attempts == 2
+    assert artifacts.witness_results[0]["status"] == "not_falsified"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "does not make the invariant false" in feedback
+
+
+def test_witness_form_validation_rejects_bad_values():
+    """Form validation (before TLC): a float has no TLA+ counterpart, and a
+    witness must assign exactly the declared variables — no extras, no
+    missing."""
+    float_reply = json.dumps({
+        "tla": VALID_TLA, "cfg": VALID_CFG, "assumptions": [],
+        "witnesses": {"bounded": {"retries": 1.5}},
+    })
+    with MockLLMServer(responses=[float_reply] * 2) as srv:
+        with pytest.raises(SpecValidationError) as exc_info:
+            build_spec(_client(srv.base_url), MODEL, jar=JAR, max_attempts=2)
+    assert any("float" in p for p in exc_info.value.problems)
+
+    wrong_vars_reply = json.dumps({
+        "tla": VALID_TLA, "cfg": VALID_CFG, "assumptions": [],
+        "witnesses": {"bounded": {"other": 1}},
+    })
+    with MockLLMServer(responses=[wrong_vars_reply] * 2) as srv:
+        with pytest.raises(SpecValidationError) as exc_info:
+            build_spec(_client(srv.base_url), MODEL, jar=JAR, max_attempts=2)
+    problems = exc_info.value.problems
+    assert any("unknown variable" in p for p in problems)
+    assert any("missing variable" in p for p in problems)
+
+
+# --- regression (falsifiability finding 2): eventually claims ----------------
+
+EVENTUALLY_MODEL = StateModel(
+    states=[
+        ModelItem("state", "sent", "Ids of sent messages.", [Citation(1, 1)]),
+        ModelItem("state", "pending", "Ids still awaiting an ack.", [Citation(1, 1)]),
+        ModelItem("state", "acked", "Ids acknowledged.", [Citation(1, 1)]),
+    ],
+    events=[ModelItem("event", "send", "Sends a message id.", [Citation(2, 2)])],
+    invariants=[
+        ModelItem(
+            "invariant", "ack_eventually",
+            "every message is eventually acknowledged", [Citation(3, 3)],
+        ),
+    ],
+    notes="",
+)
+
+# The bare completion form: 'every message in sent is acked' — that requires
+# ack in EVERY state, including intermediate ones. Not a safety invariant.
+BARE_EVENTUALLY_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE sent, pending, acked
+MsgIds == 1 .. 2
+Init == /\\ sent = {}
+        /\\ pending = {}
+        /\\ acked = {}
+Send(id) == /\\ id \\in MsgIds
+            /\\ id \\notin pending
+            /\\ sent' = sent \\cup {id}
+            /\\ pending' = pending \\cup {id}
+            /\\ UNCHANGED acked
+Ack(id) == /\\ id \\in pending
+           /\\ acked' = acked \\cup {id}
+           /\\ pending' = pending \\ {id}
+           /\\ UNCHANGED sent
+Next == \\E id \\in MsgIds : (Send(id) \\/ Ack(id))
+Spec == Init /\\ [][Next]_<<sent, pending, acked>>
+ack_eventually == \\A m \\in sent : m \\in acked
+====
+"""
+
+# The 'done or still pending' safety form: at any state, each message is
+# acked (done) or still pending.
+DISJUNCTIVE_EVENTUALLY_TLA = BARE_EVENTUALLY_TLA.replace(
+    "ack_eventually == \\A m \\in sent : m \\in acked",
+    "ack_eventually == \\A m \\in sent : m \\in acked \\/ m \\in pending",
+)
+
+EVENTUALLY_CFG = "SPECIFICATION Spec\nINVARIANT ack_eventually\n"
+# A state that falsifies the disjunction: a sent message that is neither
+# acked nor pending.
+EVENTUALLY_WITNESS = {
+    "ack_eventually": {"sent": [1], "pending": [], "acked": []},
+}
+
+
+def test_eventually_claim_requires_done_or_pending_form():
+    """Regression (falsifiability finding 2, real TLC): an 'eventually'
+    claim stated as a bare completion requirement ('every message is acked'
+    in an arbitrary state) is rejected with the 'done or still pending'
+    guidance; the disjunctive safety form passes the gate and its witness is
+    verified with real TLC."""
+    with MockLLMServer(responses=[
+        _reply(BARE_EVENTUALLY_TLA, EVENTUALLY_CFG,
+               witnesses=EVENTUALLY_WITNESS),
+        _reply(DISJUNCTIVE_EVENTUALLY_TLA, EVENTUALLY_CFG,
+               witnesses=EVENTUALLY_WITNESS),
+    ]) as srv:
+        artifacts = build_spec(_client(srv.base_url), EVENTUALLY_MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "eventually" in feedback
+    assert "done or still pending" in feedback
+    assert "arbitrary state" in feedback
+
+
+def test_eventually_claim_listed_not_checked():
+    """Regression (falsifiability finding 2): an 'eventually' claim may be
+    listed under 'not_checked' instead of being forced into a false
+    requirement — the invariant may stay undefined, the claim reaches the
+    artifacts (the report lists it), and a real safety invariant is still
+    model-checked with real TLC."""
+    mixed_model = StateModel(
+        states=EVENTUALLY_MODEL.states,
+        events=EVENTUALLY_MODEL.events,
+        invariants=[
+            EVENTUALLY_MODEL.invariants[0],
+            ModelItem("invariant", "bound",
+                      "only known message ids are ever sent", [Citation(4, 4)]),
+        ],
+        notes="",
+    )
+    mixed_tla = BARE_EVENTUALLY_TLA.replace(
+        "ack_eventually == \\A m \\in sent : m \\in acked",
+        "bound == \\A m \\in sent : m \\in MsgIds",
+    )
+    # sent = {1, 2, 3} falsifies the bound (3 is not in MsgIds); the witness
+    # replaces Init, so the Send guard never applies to it.
+    mixed_witness = {"bound": {"sent": [1, 2, 3], "pending": [], "acked": []}}
+    not_checked = [
+        "every message is eventually acknowledged — liveness, not a safety "
+        "invariant",
+    ]
+    reply = json.dumps({
+        "tla": mixed_tla,
+        "cfg": "SPECIFICATION Spec\nINVARIANT bound\n",
+        "assumptions": [],
+        "not_checked": not_checked,
+        "witnesses": mixed_witness,
+    })
+    with MockLLMServer(responses=[reply]) as srv:
+        artifacts = build_spec(_client(srv.base_url), mixed_model, jar=JAR)
+    assert artifacts.attempts == 1
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+    assert artifacts.not_checked == not_checked
 
 
 # --- regression (review finding 8): nested tuple writes ----------------------
@@ -759,7 +987,9 @@ def test_spec_constant_matching_source_name_must_match_value():
 
     # a differently named bound is free, even with a different value
     free_tla = CONST_MISMATCH_TLA.replace("MAX_RETRIES", "BOUND")
-    with MockLLMServer(responses=[_reply(free_tla)]) as srv:
+    with MockLLMServer(
+        responses=[_reply(free_tla, witnesses={"bounded": {"retries": 6}})]
+    ) as srv:
         artifacts = build_spec(
             _client(srv.base_url), MODEL, jar=JAR, source_text=CONST_SOURCE
         )
@@ -839,7 +1069,7 @@ Init == retries = 0
 Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
 Next == Send
 Spec == Init /\\ [][Next]_retries
-bounded == \\A m \\in {0 .. retries} : m >= 0
+bounded == \\A m \\in {0 .. retries} : m <= 3
 ====
 """
 
