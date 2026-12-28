@@ -227,6 +227,9 @@ def run_pipeline(
             jar=jar,
             java=java,
             source_text=source_text,
+            # Diagnostics: every attempt is persisted under the run dir,
+            # next to the final spec artifacts — also when the stage fails.
+            attempts_dir=run_dir / "spec" / "attempts",
         )
         record.spec_artifacts = artifacts
         spec_dir = run_dir / "spec"

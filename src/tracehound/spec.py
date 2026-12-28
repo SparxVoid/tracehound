@@ -235,7 +235,9 @@ class SpecArtifacts:
     # not make it false) | "invalid" (not type-correct / bad witness) |
     # "inconclusive" (no valid witness survived the retries) | "not_needed"
     # (the invariant was violated by the main check — falsifiability is
-    # proven empirically, no witness needed).
+    # proven empirically, no witness needed) | "not_checked" (the main
+    # check violated a DIFFERENT invariant, so this invariant's witness was
+    # never checked — its falsifiability is not established).
     witness_results: list[dict] = field(default_factory=list)
     # Claims deliberately not expressed as safety invariants ("eventually"
     # claims and the like), listed by the spec instead of being forced into
@@ -1206,16 +1208,85 @@ def _append_witness_init(tla: str, init_expr: str) -> str | None:
     return tla[:idx] + f"\nWitnessInit == {init_expr}" + tla[idx:]
 
 
-def _not_needed_witnesses(names: list[str]) -> list[dict]:
-    return [
-        {
-            "name": n,
-            "status": "not_needed",
-            "detail": "the invariant was violated by the main check — "
-            "falsifiability is proven empirically, no witness needed",
-        }
-        for n in names
-    ]
+def _violation_run_witnesses(names: list[str], results: list[dict]) -> list[dict]:
+    """Witness-gate entries for a run whose main check violated at least
+    one invariant.
+
+    A violated invariant needs no witness: the violation proves
+    falsifiability empirically ("not_needed"). An invariant that PASSED
+    was NOT witness-checked — the falsifiability gate is skipped when the
+    run produced a violation — so it is recorded as "not_checked": its
+    falsifiability was not established, and labelling it "not needed —
+    invariant violated" would state a violation that never happened for
+    it. ``results`` covers the runs of this attempt (one per defined
+    invariant); a name without a result also counts as not checked.
+    """
+    status_by_name = {r.get("name"): r.get("status") for r in results}
+    entries: list[dict] = []
+    for n in names:
+        if status_by_name.get(n) == "violation":
+            entries.append({
+                "name": n,
+                "status": "not_needed",
+                "detail": "the invariant was violated by the main check — "
+                "falsifiability is proven empirically, no witness needed",
+            })
+        else:
+            entries.append({
+                "name": n,
+                "status": "not_checked",
+                "detail": "the witness was not checked — the main check "
+                "violated another invariant, so the falsifiability gate was "
+                "skipped; whether this invariant can be false was NOT "
+                "established",
+            })
+    return entries
+
+
+# --- attempt diagnostics: persist every attempt as it happens -----------------
+#
+# The run directory is the audit trail of a spec stage: what the model
+# produced on EVERY attempt and what TLC actually said about it. The
+# feedback sent to the model is truncated and reformatted — these files
+# are not. Writing them never changes what is sent to the model.
+
+
+def _attempt_log_dir(attempts_dir: str | Path, attempt: int) -> Path:
+    return Path(attempts_dir) / f"attempt-{attempt:02d}"
+
+
+def _write_attempt_files(
+    log_dir: Path, module_name: str, reply: str, payload: object = None
+) -> None:
+    """Persist one attempt's model output for diagnostics — raw and
+    unmodified.
+
+    The .tla/.cfg exactly as the model produced them (saved even when
+    validation or TLC rejects the candidate — that is the point), or the
+    raw reply when no structured spec could be extracted from it.
+    """
+    log_dir.mkdir(parents=True, exist_ok=True)
+    tla = payload.get("tla") if isinstance(payload, dict) else None
+    cfg = payload.get("cfg") if isinstance(payload, dict) else None
+    if not isinstance(tla, str):
+        tla = None
+    if not isinstance(cfg, str):
+        cfg = None
+    if tla is not None:
+        (log_dir / f"{module_name}.tla").write_text(tla, encoding="utf-8")
+    if cfg is not None:
+        (log_dir / f"{module_name}.cfg").write_text(cfg, encoding="utf-8")
+    if tla is None and cfg is None:
+        (log_dir / "reply.txt").write_text(reply, encoding="utf-8")
+
+
+def _write_attempt_tlc_outputs(log_dir: Path, results: list[dict]) -> None:
+    """The FULL TLC output of one attempt's per-invariant check runs."""
+    for r in results:
+        stem = re.sub(r"\W", "_", r.get("name") or "run")
+        (log_dir / f"tlc-{stem}.txt").write_text(
+            r.get("output") or "", encoding="utf-8"
+        )
 
 
 def _run_witness_checks(
@@ -1226,6 +1297,7 @@ def _run_witness_checks(
     tlc_timeout: float,
     jar: str | Path | None,
     java: str | None,
+    tlc_log_dir: Path | None = None,
 ) -> tuple[list[dict], list[str]]:
     """Falsifiability gate: verify every invariant's witness with real TLC —
     the witness state becomes the spec's initial state (Init replaced).
@@ -1234,7 +1306,12 @@ def _run_witness_checks(
     the witness does not falsify; error -> not type-correct; timeout ->
     inconclusive. Returns (witness_results, problems): problems drive the
     feedback loop; an exhausted retry budget leaves the results as they
-    are (falsifiability inconclusive), it is not a spec error."""
+    are (falsifiability inconclusive), it is not a spec error.
+
+    ``tlc_log_dir`` (when given): the FULL output of every TLC run of the
+    gate is written there (witness-<name>.txt, and witness-<name>-typeok.txt
+    for the TypeOK gate run) — diagnostics only, never model-facing.
+    """
     results: list[dict] = []
     problems: list[str] = []
     with tempfile.TemporaryDirectory(prefix="tracehound-witness-") as tmp:
@@ -1310,6 +1387,11 @@ def _run_witness_checks(
                     to_work, module_name, jar=jar, java=java,
                     timeout=tlc_timeout, workdir=to_work, coverage=False,
                 )
+                if tlc_log_dir is not None:
+                    stem = re.sub(r"\W", "_", name)
+                    (tlc_log_dir / f"witness-{stem}-typeok.txt").write_text(
+                        to_result.output or "", encoding="utf-8"
+                    )
                 if to_result.status == "error" and (
                     "violated by the initial state" in (to_result.output or "")
                 ):
@@ -1357,6 +1439,11 @@ def _run_witness_checks(
                 work, module_name, jar=jar, java=java, timeout=tlc_timeout,
                 workdir=work, coverage=False,
             )
+            if tlc_log_dir is not None:
+                stem = re.sub(r"\W", "_", name)
+                (tlc_log_dir / f"witness-{stem}.txt").write_text(
+                    result.output or "", encoding="utf-8"
+                )
             if result.status == "violation" or (
                 result.status == "error"
                 and "violated by the initial state" in (result.output or "")
@@ -1568,6 +1655,7 @@ def build_spec(
     jar: str | Path | None = None,
     java: str | None = None,
     source_text: str | None = None,
+    attempts_dir: str | Path | None = None,
 ) -> SpecArtifacts:
     """Run the spec stage: validated model in, TLC-checkable spec out.
 
@@ -1589,7 +1677,11 @@ def build_spec(
     with the witness gate as the only obstacle, the artifacts report
     falsifiability as inconclusive (``witness_results``) — never "no
     violation", and never an exception. A violated invariant needs no
-    witness: the violation proves falsifiability empirically.
+    witness: the violation proves falsifiability empirically. An
+    invariant that PASSED while another was violated is recorded as
+    ``not_checked`` — the gate was skipped, so its falsifiability was not
+    established (never "not needed — invariant violated", which would
+    state a violation that never happened for it).
 
     "Eventually" claims are not safety invariants: an invariant whose
     model description states an 'eventually' claim must be expressed in
@@ -1605,6 +1697,14 @@ def build_spec(
     a name with module-level constants in the source must carry the source's
     values (spec pitfalls); mismatches are fed back like every other
     structural problem.
+
+    When ``attempts_dir`` is given, every attempt is persisted there for
+    diagnostics — the raw ``.tla``/``.cfg`` exactly as the model produced
+    them (or the raw reply when no spec could be extracted), and the FULL
+    TLC output of every run of the attempt (per-invariant check runs and
+    witness-gate runs). The files are written as the attempts proceed, so
+    they exist even when the stage fails; saving them never changes what
+    is sent to the model.
     """
     if not model.invariants:
         return SpecArtifacts(
@@ -1644,13 +1744,26 @@ def build_spec(
 
     for attempt in range(1, max_attempts + 1):
         reply = client.chat(messages, temperature=0.0, purpose="spec")
+        # Diagnostics: persist this attempt as it happens — the raw
+        # candidate and the FULL TLC output — so the run directory holds
+        # every attempt even when the stage later fails. Saving never
+        # changes what is sent to the model.
+        log_dir = (
+            _attempt_log_dir(attempts_dir, attempt)
+            if attempts_dir is not None
+            else None
+        )
         try:
             payload = extract_json(reply)
         except LLMError as exc:
             problems = [f"reply was not valid JSON: {exc}"]
             vacuity = []
             tlc_output = ""
+            if log_dir is not None:
+                _write_attempt_files(log_dir, module_name, reply)
         else:
+            if log_dir is not None:
+                _write_attempt_files(log_dir, module_name, reply, payload)
             problems, defined_names, safety_only = _validate_structure(
                 payload,
                 module_name,
@@ -1683,14 +1796,19 @@ def build_spec(
                     tla, defined_names, module_name, tlc_timeout, jar, java
                 )
                 last_results = results
+                if log_dir is not None:
+                    _write_attempt_tlc_outputs(log_dir, results)
                 if not problems and not vacuity:
                     has_violation = any(r["status"] == "violation" for r in results)
                     if has_violation:
-                        # A real violation stands — falsifiability is proven
-                        # empirically; the witness gate is moot.
+                        # A real violation stands — the witness gate is
+                        # skipped: violated invariants need no witness,
+                        # passed ones are recorded as not checked.
                         return _artifacts(
                             module_name, tla, cfg, attempt, results, assumptions,
-                            witness_results=_not_needed_witnesses(defined_names),
+                            witness_results=_violation_run_witnesses(
+                                defined_names, results
+                            ),
                             not_checked=not_checked,
                             liveness_not_verified=safety_only,
                         )
@@ -1700,6 +1818,7 @@ def build_spec(
                     witness_results, witness_problems = _run_witness_checks(
                         tla, defined_names, payload.get("witnesses") or {},
                         module_name, tlc_timeout, jar, java,
+                        tlc_log_dir=log_dir,
                     )
                     if not witness_problems:
                         return _artifacts(
@@ -1726,7 +1845,9 @@ def build_spec(
                         return _artifacts(
                             module_name, tla, cfg, attempt, results, assumptions,
                             vacuous=True, vacuity_reasons=vacuity,
-                            witness_results=_not_needed_witnesses(defined_names),
+                            witness_results=_violation_run_witnesses(
+                                defined_names, results
+                            ),
                             not_checked=not_checked,
                             liveness_not_verified=safety_only,
                         )

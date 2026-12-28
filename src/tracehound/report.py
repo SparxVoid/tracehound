@@ -122,6 +122,7 @@ _WITNESS_LABELS = {
     "invalid": "NOT established — witness not type-correct",
     "inconclusive": "inconclusive — no valid witness",
     "not_needed": "not needed — invariant violated",
+    "not_checked": "not checked — another invariant violated",
 }
 
 
@@ -162,9 +163,14 @@ def _spec_section(record: RunRecord) -> str:
             vac = "no" if r.get("vacuous") else ("yes" if status.startswith(("pass", "violation")) else "-")
             lines.append(f"| {r['name']} | {status} | {vac} | {_witness_label(witnesses.get(r['name']))} |")
         lines.append("")
+        # "not_checked" is excluded on purpose: the gate was skipped by
+        # design (another invariant was violated — the verdict is not
+        # "none"), not attempted-and-failed like the statuses below.
         unestablished = [
             w for w in witnesses.values()
-            if w.get("status") not in ("falsifiable", "not_needed")
+            if w.get("status") not in (
+                "falsifiable", "not_needed", "not_checked",
+            )
         ]
         if unestablished:
             lines.append("**Falsifiability NOT established — a pass would prove nothing:**")

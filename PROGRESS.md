@@ -1316,6 +1316,91 @@ not performed against any other model. Nothing was tuned against set1.
 
 ---
 
+## Spec attempt diagnostics + honest witness labelling — fix/spec-diagnostics, 2026-12-28 19:59 (Europe/Oslo) — verified, 184/184 tests
+
+Two review points on the spec stage: every attempt is now persisted in the
+run directory (also when the stage fails), and a passed invariant in a
+violating run is labelled truthfully instead of "not needed — invariant
+violated".
+
+### 1. Every attempt saved in the run dir (`spec.py`, `pipeline.py`)
+
+`build_spec` gained an optional `attempts_dir`; the pipeline passes
+`runs/<id>/spec/attempts/`. Per attempt (`attempt-NN/`):
+
+- `Model.tla` / `Model.cfg` — the raw candidate exactly as the model
+  produced it, saved even when validation or TLC rejects it (that is the
+  point), or `reply.txt` when no structured spec could be extracted.
+- `tlc-<invariant>.txt` — the FULL TLC output of every per-invariant check
+  run (`_write_attempt_tlc_outputs`).
+- `witness-<invariant>.txt` and `witness-<invariant>-typeok.txt` — the FULL
+  output of the witness-gate runs (`_run_witness_checks` gained a
+  `tlc_log_dir`).
+
+Files are written as attempts proceed, so they exist even when the stage
+fails (covered: five garbage replies → five `reply.txt` on disk next to the
+failed-stage report). What is sent to the model is untouched: a test proves
+the request bodies are byte-identical with and without an attempts dir (the
+model-facing feedback stays truncated at `FEEDBACK_OUTPUT_LIMIT`; the saved
+files are not). TLC output is not byte-deterministic across runs (pid,
+seed, timestamps), so the tests assert its character — full head intact,
+real error lines present — not exact bytes.
+
+### 2. "not needed — invariant violated" only for actually violated invariants (`spec.py`, `report.py`, `html_report.py`)
+
+When the main check violated one invariant and passed another, the witness
+gate was skipped and the passing invariant was labelled "not needed —
+invariant violated" — stating a violation that never happened for it.
+`_not_needed_witnesses` became `_violation_run_witnesses`: violated →
+`not_needed` (the violation proves falsifiability empirically), passed →
+new `not_checked` status ("the witness was not checked — the main check
+violated another invariant, so the falsifiability gate was skipped; whether
+this invariant can be false was NOT established"). Both report renderers
+label `not_checked` as "not checked — another invariant violated" and
+exclude it from the "Falsifiability NOT established" warning block: the
+gate was skipped by design there (the verdict is not "none"), not
+attempted-and-failed like `not_falsified`/`invalid`/`inconclusive`. Verdict
+logic untouched — `not_checked` can only appear in violating runs, and the
+pipeline's undecided check only runs when no violation was found.
+
+### Regression tests (7 new, real TLC + mock LLM server; 177 → 184)
+
+- `test_every_attempt_is_saved_with_raw_spec_and_full_tlc_output` — two
+  attempts (TLC error, then clean pass): raw `.tla`/`.cfg` per attempt,
+  full check-run and witness-gate TLC output.
+- `test_saving_attempts_does_not_change_what_the_model_receives` — request
+  bodies byte-identical with and without an attempts dir (structural
+  failure, so TLC never runs and feedback is deterministic).
+- `test_failed_spec_stage_still_saves_every_attempt` — non-JSON replies:
+  `reply.txt` per attempt, `SpecValidationError` still raised.
+- `test_passed_invariant_in_violating_run_is_labelled_not_checked` —
+  `witness_results`: violated → `not_needed`, passed → `not_checked`.
+- `test_spec_attempts_saved_in_run_dir` — pipeline wiring: attempts under
+  `runs/<id>/spec/attempts/` next to the final spec artifacts.
+- `test_failed_spec_stage_saves_attempts_in_run_dir` — failed stage: all
+  attempts on disk, report still says "spec stage failed".
+- `test_report_labels_passed_invariant_not_checked` — md + html: the
+  passing invariant's row says "not checked", never "not needed".
+
+RED confirmed first: `TypeError` for the missing `attempts_dir` feature and
+`'not_needed' == 'not_checked'` for the labelling bug.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+184 passed in 247.80s (0:04:07)
+```
+
+### Not verified against a live model
+
+The saving code path is model-agnostic (same `build_spec` loop), but no run
+against a live endpoint was performed — `TRACEHOUND_*` env vars unset
+(André's choice, unchanged). The attempts dir contents for real-model runs
+are therefore verified by construction and mock-server runs only.
+
+---
+
 
 
 

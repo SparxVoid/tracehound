@@ -1270,3 +1270,128 @@ def test_eventually_detection_beyond_keyword_labels_safety_only():
     # The disjunctive invariant is a safety check only — liveness was not
     # verified, and the artifacts say so (the report renders them).
     assert artifacts.liveness_not_verified == ["ack_eventually"]
+
+
+# --- spec diagnostics: every attempt is saved --------------------------------
+
+
+def test_every_attempt_is_saved_with_raw_spec_and_full_tlc_output(tmp_path):
+    """Regression (spec diagnostics): every attempt is persisted under the
+    attempts dir — the raw .tla/.cfg exactly as the model produced them
+    (even when TLC rejects the candidate), and the FULL output of every TLC
+    run of the attempt (per-invariant check runs and witness-gate runs).
+    The feedback sent to the model is truncated and reformatted; the saved
+    artifacts are not."""
+    attempts_dir = tmp_path / "spec" / "attempts"
+    with MockLLMServer(responses=[_reply(BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, attempts_dir=attempts_dir
+        )
+    assert artifacts.attempts == 2
+    # attempt 1: the broken candidate exactly as the model wrote it
+    a1 = attempts_dir / "attempt-01"
+    assert (a1 / "Model.tla").read_text(encoding="utf-8") == BROKEN_TLA
+    assert (a1 / "Model.cfg").read_text(encoding="utf-8") == VALID_CFG
+    # the FULL TLC output for the attempt's check run — not the tail-
+    # truncated feedback: the version line at the top of the output is intact
+    tlc1 = (a1 / "tlc-bounded.txt").read_text(encoding="utf-8")
+    assert tlc1.startswith("TLC2 Version")
+    assert "Unknown operator" in tlc1
+    assert "Error: Parsing or semantic analysis failed." in tlc1
+    # attempt 2: the valid candidate, its passing check run, and the
+    # witness-gate run.
+    a2 = attempts_dir / "attempt-02"
+    assert (a2 / "Model.tla").read_text(encoding="utf-8") == VALID_TLA
+    assert (a2 / "Model.cfg").read_text(encoding="utf-8") == VALID_CFG
+    tlc2 = (a2 / "tlc-bounded.txt").read_text(encoding="utf-8")
+    assert tlc2.startswith("TLC2 Version")
+    assert "Model checking completed" in tlc2
+    witness_tlc = (a2 / "witness-bounded.txt").read_text(encoding="utf-8")
+    assert witness_tlc.startswith("TLC2 Version")
+
+
+def test_saving_attempts_does_not_change_what_the_model_receives(tmp_path):
+    """The attempt log is pure diagnostics: the requests sent to the model
+    are byte-identical with and without an attempts dir. The comparison uses
+    a structural failure (TLC never runs), because the feedback message for
+    a TLC failure embeds TLC's output — which is inherently non-deterministic
+    across runs (pid, seed, timestamps) — and can only be compared
+    structurally."""
+    bad_header = BROKEN_TLA.replace(
+        "---- MODULE Model ----", "---- MODULE Wrong ----"
+    )
+
+    def run(with_dir: bool) -> list[dict]:
+        with MockLLMServer(
+            responses=[_reply(bad_header), _reply(bad_header)]
+        ) as srv:
+            kwargs = {"attempts_dir": tmp_path / "attempts"} if with_dir else {}
+            with pytest.raises(SpecValidationError):
+                build_spec(
+                    _client(srv.base_url), MODEL, jar=JAR,
+                    max_attempts=2, **kwargs,
+                )
+            return [r["body"] for r in srv.requests]
+
+    without = run(with_dir=False)
+    with_dir = run(with_dir=True)
+    assert len(without) == 2 and len(with_dir) == 2
+    # every request, byte for byte — the model-facing protocol is untouched
+    assert without == with_dir
+
+
+def test_failed_spec_stage_still_saves_every_attempt(tmp_path):
+    """Regression (spec diagnostics): the attempts dir is written as the
+    attempts proceed, so a stage that ultimately FAILS still leaves every
+    attempt on disk — the raw candidate spec and its full TLC output. A
+    reply that was not JSON at all is saved raw as reply.txt."""
+    attempts_dir = tmp_path / "attempts"
+    with MockLLMServer(responses=[_reply(BROKEN_TLA)] * 2) as srv:
+        with pytest.raises(SpecValidationError):
+            build_spec(
+                _client(srv.base_url), MODEL, jar=JAR,
+                max_attempts=2, attempts_dir=attempts_dir,
+            )
+    for i in (1, 2):
+        d = attempts_dir / f"attempt-{i:02d}"
+        assert (d / "Model.tla").read_text(encoding="utf-8") == BROKEN_TLA
+        assert (d / "Model.cfg").read_text(encoding="utf-8") == VALID_CFG
+        tlc = (d / "tlc-bounded.txt").read_text(encoding="utf-8")
+        assert tlc.startswith("TLC2 Version")
+        assert "Error: Parsing or semantic analysis failed." in tlc
+    # a reply that is not JSON at all: the raw reply is the attempt's record
+    raw_dir = tmp_path / "raw-attempts"
+    with MockLLMServer(responses=["I cannot do that."] * 2) as srv:
+        with pytest.raises(SpecValidationError):
+            build_spec(
+                _client(srv.base_url), MODEL, jar=JAR,
+                max_attempts=2, attempts_dir=raw_dir,
+            )
+    for i in (1, 2):
+        d = raw_dir / f"attempt-{i:02d}"
+        assert (d / "reply.txt").read_text(encoding="utf-8") == "I cannot do that."
+        assert not (d / "Model.tla").exists()
+
+
+# --- regression (report honesty): not_needed is for violated invariants only --
+
+
+def test_passed_invariant_in_violating_run_is_labelled_not_checked():
+    """Regression (report honesty): when another invariant is violated, an
+    invariant that PASSED its own TLC run must be recorded as 'not
+    checked' — its witness was never checked (the falsifiability gate is
+    skipped when the run produced a violation). Labelling it 'not needed —
+    invariant violated' would state a violation that never happened for it.
+    The violated invariant itself stays 'not_needed': the violation proves
+    falsifiability empirically."""
+    with MockLLMServer(responses=[_reply(TWO_TLA, TWO_CFG)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), TWO_MODEL, jar=JAR)
+    assert artifacts.tlc_status == "violation"
+    results = {r["name"]: r for r in artifacts.invariant_results}
+    assert results["non_negative"]["status"] == "pass"
+    assert results["upper_bound"]["status"] == "violation"
+    by_name = {w["name"]: w for w in artifacts.witness_results}
+    assert by_name["upper_bound"]["status"] == "not_needed"
+    assert by_name["non_negative"]["status"] == "not_checked"
+    assert "not checked" in by_name["non_negative"]["detail"]
+    assert "another invariant" in by_name["non_negative"]["detail"]

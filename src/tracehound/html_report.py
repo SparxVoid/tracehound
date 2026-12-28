@@ -318,6 +318,7 @@ _WITNESS_LABELS = {
     "invalid": "NOT established — witness not type-correct",
     "inconclusive": "inconclusive — no valid witness",
     "not_needed": "not needed — invariant violated",
+    "not_checked": "not checked — another invariant violated",
 }
 
 
@@ -382,9 +383,14 @@ def _spec_details(record: RunRecord) -> list[str]:
                 f"<td>{_esc(status)}</td><td>{vac}</td><td>{_esc(label)}</td></tr>"
             )
         lines.append("</table>")
+        # "not_checked" is excluded on purpose: the gate was skipped by
+        # design (another invariant was violated — the verdict is not
+        # "none"), not attempted-and-failed like the statuses below.
         unestablished = [
             w for w in witnesses.values()
-            if w.get("status") not in ("falsifiable", "not_needed")
+            if w.get("status") not in (
+                "falsifiable", "not_needed", "not_checked",
+            )
         ]
         if unestablished:
             lines.append(

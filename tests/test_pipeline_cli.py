@@ -801,3 +801,123 @@ def test_cli_writes_html_report_and_index(tmp_path, monkeypatch):
     assert "CONFIRMED" in index  # verdict
     import re
     assert re.search(r"\d+h \d+dm|\d+m \d+s|\d+s", index)  # duration
+
+
+# --- spec diagnostics: every attempt is saved in the run dir ------------------
+
+# Passes structural validation but TLC rejects it: 'y' is not declared.
+BROKEN_SPEC_TLA = VIOLATING_TLA.replace(
+    "retries' = IF retries < 5 THEN retries + 1 ELSE retries",
+    "retries' = y + 1",
+)
+
+
+def test_spec_attempts_saved_in_run_dir(tmp_path, monkeypatch):
+    """Regression (spec diagnostics): every spec attempt is saved under
+    runs/<id>/spec/attempts/ — the raw .tla/.cfg of each attempt and the
+    full TLC output of its runs — including a failed first attempt, next
+    to the final spec artifacts."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(MODEL_JSON),
+        VERIFY_ACCEPT,
+        # attempt 1: structurally valid but TLC rejects it (undeclared 'y')
+        json.dumps({"tla": BROKEN_SPEC_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
+        # attempt 2: valid, violating — the run continues to the repro
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
+                    "witnesses": {"success_bound": {"retries": 4}}}),
+        json.dumps(REPRO_PLAN),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = _run_dir(runs_dir)
+    attempts = run_dir / "spec" / "attempts"
+    a1 = attempts / "attempt-01"
+    assert (a1 / "Model.tla").read_text(encoding="utf-8") == BROKEN_SPEC_TLA
+    assert (a1 / "Model.cfg").read_text(encoding="utf-8") == CFG
+    tlc1 = (a1 / "tlc-success_bound.txt").read_text(encoding="utf-8")
+    assert tlc1.startswith("TLC2 Version")  # the FULL output, not a fragment
+    assert "Error:" in tlc1
+    a2 = attempts / "attempt-02"
+    assert (a2 / "Model.tla").read_text(encoding="utf-8") == VIOLATING_TLA
+    assert (a2 / "tlc-success_bound.txt").is_file()
+    # the final spec artifacts are written as before, next to the attempts
+    assert (run_dir / "spec" / "Model.tla").read_text(encoding="utf-8") == VIOLATING_TLA
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["stages"]["spec"]["attempts"] == 2
+    assert record["finding"]["kind"] == "confirmed"
+
+
+def test_failed_spec_stage_saves_attempts_in_run_dir(tmp_path, monkeypatch):
+    """Regression (spec diagnostics): when the spec stage FAILS, every
+    attempt is still on disk under runs/<id>/spec/attempts/ — the raw
+    reply when it was not JSON at all — next to the report that says the
+    stage failed."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    responses = [json.dumps(MODEL_JSON), VERIFY_ACCEPT] + ["garbage"] * 5
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 1
+    run_dir = _run_dir(runs_dir)
+    attempts = run_dir / "spec" / "attempts"
+    for i in range(1, 6):
+        d = attempts / f"attempt-{i:02d}"
+        assert (d / "reply.txt").read_text(encoding="utf-8") == "garbage"
+    # the stage failure is reported as before
+    record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
+    assert record["stages"]["spec"]["status"] == "failed"
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    assert "spec stage failed" in report
+
+
+# --- regression (report honesty): not_needed is for violated invariants only --
+
+
+def test_report_labels_passed_invariant_not_checked(tmp_path, monkeypatch):
+    """Regression (report honesty): with two invariants where only one is
+    violated, the report's falsifiability column must say 'not checked'
+    for the invariant that PASSED its TLC run — never 'not needed —
+    invariant violated' (it was not violated; its witness was simply never
+    checked). The HTML page carries the same label."""
+    source = tmp_path / "counter.py"
+    source.write_text(COUNTER_SOURCE, encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(TWO_INV_MODEL),
+        json.dumps({"merge": []}),  # semantic-merge call: no duplicates
+        VERIFY_ACCEPT,  # non_negative
+        VERIFY_ACCEPT,  # upper_bound
+        json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": [],
+                    "witnesses": {"non_negative": {"x": 4}, "upper_bound": {"x": 4}}}),
+        json.dumps(REPRO_TWO_INV),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = next(p for p in runs_dir.iterdir() if p.is_dir())
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    lines = report.splitlines()
+    passed_rows = [ln for ln in lines if ln.startswith("| non_negative | pass |")]
+    assert len(passed_rows) == 1
+    assert "not checked" in passed_rows[0]
+    assert "not needed" not in passed_rows[0]
+    violated_rows = [ln for ln in lines if ln.startswith("| upper_bound | violation |")]
+    assert len(violated_rows) == 1
+    assert "not needed" in violated_rows[0]
+    # the HTML page carries the same corrected label (the spec table row:
+    # 4 cells — name, status, vacuity, falsifiability label)
+    page = (run_dir / "report.html").read_text(encoding="utf-8")
+    html_rows = [
+        ln for ln in page.splitlines()
+        if "<code>non_negative</code>" in ln and ln.count("<td>") == 4
+    ]
+    assert len(html_rows) == 1
+    assert "not checked" in html_rows[0]
+    assert "not needed" not in html_rows[0]
