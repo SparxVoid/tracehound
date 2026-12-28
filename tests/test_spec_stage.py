@@ -767,6 +767,70 @@ def test_spec_constant_matching_source_name_must_match_value():
     assert artifacts.tlc_status == "pass"
 
 
+# --- regression (spec pitfalls, real case): name comparison ignores case and
+# underscores; colliding source constants decide by exact name only
+
+
+TRANSMISSION_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+MaxTransmissions == 2
+Init == retries = 0
+Send == retries' = IF retries < MaxTransmissions THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == retries <= MaxTransmissions
+====
+"""
+
+
+def test_constant_fidelity_ignores_case_and_underscores():
+    """Regression (spec pitfalls, real case): the spec defined
+    'MaxTransmissions == 2' while the source has 'MAX_TRANSMISSIONS = 3' —
+    exact-name matching missed it. Names are compared ignoring case and
+    underscores, so the mismatch is rejected with feedback naming both
+    spellings (TLC never runs); the corrected value passes. When two source
+    constants collide under that normalization the match is ambiguous: only
+    an exact name match decides, a fuzzy one stays free."""
+    source = "MAX_TRANSMISSIONS = 3\n"
+    fixed = TRANSMISSION_TLA.replace("MaxTransmissions == 2", "MaxTransmissions == 3")
+    with MockLLMServer(
+        responses=[_reply(TRANSMISSION_TLA), _reply(fixed)]
+    ) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, source_text=source
+        )
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "MaxTransmissions == 2" in feedback
+    assert "MAX_TRANSMISSIONS = 3" in feedback
+    assert "(no TLC output)" in feedback  # structural problem: TLC never ran
+
+    # collision: two source constants normalize to the same key. A fuzzy
+    # spec name is ambiguous then and stays free; an exact name decides.
+    collide_source = "MAX_TRANSMISSIONS = 3\nMAXTRANSMISSIONS = 5\n"
+    with MockLLMServer(responses=[_reply(TRANSMISSION_TLA)]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, source_text=collide_source
+        )
+    assert artifacts.attempts == 1
+    assert artifacts.tlc_status == "pass"
+
+    exact_bad = TRANSMISSION_TLA.replace("MaxTransmissions", "MAXTRANSMISSIONS")
+    with MockLLMServer(responses=[_reply(exact_bad)] * 5) as srv:
+        with pytest.raises(SpecValidationError) as exc_info:
+            build_spec(
+                _client(srv.base_url), MODEL, jar=JAR, source_text=collide_source
+            )
+    assert exc_info.value.attempts == 5
+    assert any("MAXTRANSMISSIONS" in p for p in exc_info.value.problems)
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "MAXTRANSMISSIONS == 2" in feedback
+    assert "MAXTRANSMISSIONS = 5" in feedback
+
+
 BRACED_RANGE_TLA = """\
 ---- MODULE Model ----
 EXTENDS Integers

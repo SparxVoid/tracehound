@@ -945,6 +945,47 @@ empty-set exemptions, and comment-stripped constant matching.
 
 ---
 
+## Constant fidelity: case/underscore-insensitive name comparison — fix/spec-pitfalls, 2026-12-28 07:03 (Europe/Oslo) — verified, 149/149 tests
+
+The real case the exact-name rule missed: the spec defined
+'MaxTransmissions == 2' while the source has 'MAX_TRANSMISSIONS = 3'.
+Constant names are now compared ignoring case and underscores
+(`_normalize_const_name`: lowercase, drop `_`), so a rename that keeps the
+letters does not escape the check. When two source constants collide under
+that normalization the match is ambiguous: only an EXACT name match decides
+(the value is compared against that constant); a fuzzy ambiguous name stays
+silent — never guess which constant the spec means. Feedback now names both
+spellings. No other rule touched; nothing tuned against eval/set1.
+
+### Changes
+
+- `src/tracehound/spec.py`: `_normalize_const_name` + collision-aware
+  `_constant_mismatch_problems` (exact match first, then the unique
+  normalized candidate; 0 or 2+ candidates -> silent); section comment
+  updated.
+- `tests/test_spec_stage.py`:
+  `test_constant_fidelity_ignores_case_and_underscores` — the real case
+  (rejected with both spellings in the feedback, corrected value passes
+  real TLC), collision fuzzy-free, collision exact-decides.
+- `README.md`: the rule's sentence notes the comparison.
+- Baseline grep first (house rule): no existing fixture defines a bare TLA
+  int constant, so the widened match cannot trip any of them.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/test_spec_stage.py -k "constant or braced_range" -v
+tests/test_spec_stage.py::test_spec_constant_matching_source_name_must_match_value PASSED [ 33%]
+tests/test_spec_stage.py::test_constant_fidelity_ignores_case_and_underscores PASSED [ 66%]
+tests/test_spec_stage.py::test_quantification_over_braced_range_rejected PASSED [100%]
+3 passed, 27 deselected in 9.02s
+
+$ .venv/Scripts/python.exe -m pytest tests/
+149 passed in 116.50s (0:01:56)
+```
+
+---
+
 
 
 

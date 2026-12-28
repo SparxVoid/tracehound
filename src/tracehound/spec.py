@@ -351,11 +351,15 @@ def _empty_set_invariant_problems(tla: str, invariant_names: list[str]) -> list[
 # An integer constant in the spec that shares a name with a module-level
 # integer constant in the analyzed source must carry the source's value:
 # the spec models THAT source, so a same-named constant with a different
-# value silently checks a different program. Bounds the spec gives a
-# DIFFERENT name stay free — they are the spec's own vocabulary. Only
-# plain integer literals are decided on both sides (a spec RHS that is an
-# expression, a source value that is not a literal): the rest stays
-# silent — never guess.
+# value silently checks a different program. Names are compared ignoring
+# case and underscores ('MaxTransmissions' vs 'MAX_TRANSMISSIONS'), so a
+# rename that keeps the letters does not escape the check; bounds under a
+# genuinely different name stay free — they are the spec's own vocabulary.
+# When two source constants collide under that normalization the match is
+# ambiguous and only an EXACT name match decides — a fuzzy one stays
+# silent. Only plain integer literals are decided on both sides (a spec
+# RHS that is an expression, a source value that is not a literal): the
+# rest stays silent — never guess.
 
 # '\in' followed by a brace group without nested braces; the content is
 # checked for a bare range before anything is flagged.
@@ -430,24 +434,44 @@ def _module_int_constants(source_text: str | None) -> dict[str, int]:
     return constants
 
 
+def _normalize_const_name(name: str) -> str:
+    """Comparison key for constant names: case- and underscore-insensitive
+    ('MAX_TRANSMISSIONS' and 'MaxTransmissions' both give
+    'maxtransmissions')."""
+    return name.lower().replace("_", "")
+
+
 def _constant_mismatch_problems(tla: str, source_constants: dict[str, int]) -> list[str]:
     """An integer constant in the spec that shares a name with a module-level
-    integer constant in the analyzed source must carry the source's value."""
+    integer constant in the analyzed source must carry the source's value;
+    names are compared ignoring case and underscores. Two source constants
+    colliding under that normalization make the match ambiguous — only an
+    exact name match decides then, a fuzzy one stays silent."""
     problems: list[str] = []
     if not tla or not source_constants:
         return problems
+    by_norm: dict[str, list[str]] = {}
+    for name in source_constants:
+        by_norm.setdefault(_normalize_const_name(name), []).append(name)
     body = _strip_comments(tla)
     for m in _TLA_INT_CONST_RE.finditer(body):
         name, value = m.group(1), int(m.group(2))
-        source_value = source_constants.get(name)
-        if source_value is not None and source_value != value:
+        if name in source_constants:
+            source_name = name
+        else:
+            candidates = by_norm.get(_normalize_const_name(name), [])
+            if len(candidates) != 1:
+                continue  # no candidate, or an ambiguous collision: exact only
+            source_name = candidates[0]
+        source_value = source_constants[source_name]
+        if source_value != value:
             problems.append(
                 f"spec constant '{name} == {value}' contradicts the source "
-                f"module-level constant '{name} = {source_value}': an integer "
-                f"constant in the spec that shares a name with a source "
-                f"constant must have the same value — use {source_value}, or "
-                f"give the operator a different name if it models a different "
-                f"bound"
+                f"module-level constant '{source_name} = {source_value}': an "
+                f"integer constant in the spec that shares a name with a "
+                f"source constant (ignoring case and underscores) must have "
+                f"the same value — use {source_value}, or give the operator "
+                f"a genuinely different name if it models a different bound"
             )
     return problems
 
