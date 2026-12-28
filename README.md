@@ -99,16 +99,28 @@ is FALSE — which the harness verifies with **TLC as an initial state**. A
 violation from the witness state makes the invariant falsifiable; a
 witness that does not falsify (or is not type-correct) is fed back for a
 retry, and when the retries are exhausted the run is reported
-**inconclusive** with the reason — never as "no violation". Provable
-tautologies ("x = x", "x <= x") are still rejected at validation, and a
-violated invariant needs no witness (the violation proves falsifiability).
+**inconclusive** with the reason — never as "no violation". Type
+correctness is enforced against the spec's own **TypeOK** well-formedness
+predicate where one is defined (a witness outside the declared domains is
+rejected, not counted as falsifying); sequences/tuples and integer-domain
+functions use reserved witness wrappers (`{"__seq__": [...]}`,
+`{"__fun__": [[k, v], ...]}`) because a plain JSON array is always a set.
+The witness state is selected through a generated `WitnessInit` and the
+TLC cfg (`INIT`/`NEXT` fields) — the spec's `Init` body is never edited.
+Provable tautologies ("x = x", "x <= x") are still rejected at validation,
+and a violated invariant needs no witness (the violation proves
+falsifiability).
 
 **"Eventually" claims are not safety invariants.** An invariant derived
-from an "eventually X" requirement must be expressed in the safety form
-"done or still pending" (a disjunction — at any state, each work item is
-done or still pending), or listed under **not checked**; the harness never
-accepts a requirement that work be complete in an arbitrary state. The
-report lists the not-checked claims next to the results.
+from an "eventually X" requirement (marker words: eventually, eventual,
+liveness, someday, at some point — lexical detection is bypassable, so the
+report is explicit about what was not checked) must be expressed in the
+safety form "done or still pending" (a disjunction — at any state, each
+work item is done or still pending), or listed under **not checked**; the
+harness never accepts a requirement that work be complete in an arbitrary
+state. A safety-form invariant is checked as a **safety property only** —
+the report states that liveness (eventual completion) was **not verified**.
+The report lists the not-checked claims next to the results.
 
 The spec stage lists the **environment assumptions**
 (explicit preconditions on acks, replies, timeouts) next to each

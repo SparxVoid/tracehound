@@ -411,6 +411,22 @@ def _spec_details(record: RunRecord) -> list[str]:
             + "".join(f"<li>{_esc(c)}</li>" for c in not_checked)
             + "</ul>"
         )
+    liveness_nv = getattr(artifacts, "liveness_not_verified", None) or []
+    if liveness_nv:
+        lines.append(
+            '<p class="section-note"><strong>Liveness NOT verified — safety '
+            "checks only:</strong></p>"
+        )
+        lines.append(
+            "<ul>"
+            + "".join(
+                f"<li><code>{_esc(str(n))}</code>: checked in the 'done or "
+                "still pending' safety form only — the eventual-completion "
+                "(liveness) claim was NOT verified</li>"
+                for n in liveness_nv
+            )
+            + "</ul>"
+        )
     vacuity_reasons = getattr(artifacts, "vacuity_reasons", None) or []
     if vacuity_reasons:
         if getattr(artifacts, "vacuous", False):

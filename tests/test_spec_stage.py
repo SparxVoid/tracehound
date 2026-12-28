@@ -636,7 +636,7 @@ def test_fabricated_invariant_for_zero_invariant_model_rejected():
     from tracehound.spec import _validate_structure
 
     payload = json.loads(_reply(VALID_TLA, "SPECIFICATION Spec\nINVARIANT invented\n"))
-    problems, _defined = _validate_structure(payload, "Model", [])
+    problems, _defined, _safety = _validate_structure(payload, "Model", [])
     assert any("must not invent" in p for p in problems)
 
 
@@ -1099,3 +1099,174 @@ def test_quantification_over_braced_range_rejected():
     system = srv.requests[0]["body"]["messages"][0]["content"]
     assert "{a .. b}" in system
     assert "\\in a .. b" in system
+
+
+# --- regression (review point 1): witnesses must satisfy TypeOK --------------
+
+TYPEOK_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE x
+TypeOK == x \\in 0 .. 5
+Init == x = 0
+Step == x' = IF x < 3 THEN x + 1 ELSE x
+Next == Step
+Spec == Init /\\ [][Step]_x
+bounded == x <= 3
+====
+"""
+
+
+def test_witness_violating_typeok_is_rejected_not_falsifying():
+    """Regression (review point 1, real TLC): a witness OUTSIDE the spec's
+    declared domains (x = 7 for TypeOK == x \\in 0 .. 5) is not type-correct
+    evidence even though it falsifies the invariant — the witness state must
+    satisfy TypeOK (when the invariant under test is not TypeOK itself). The
+    rejected witness is fed back and retried; the in-domain witness (x = 4)
+    falsifies 'bounded' and is accepted."""
+    bad_reply = _reply(TYPEOK_TLA, "SPECIFICATION Spec\nINVARIANT bounded\n",
+                       witnesses={"bounded": {"x": 7}})
+    good_reply = _reply(TYPEOK_TLA, "SPECIFICATION Spec\nINVARIANT bounded\n",
+                        witnesses={"bounded": {"x": 4}})
+    with MockLLMServer(responses=[bad_reply, good_reply]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, max_attempts=2
+        )
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.attempts == 2
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "TypeOK" in feedback
+    assert "not type-correct" in feedback
+
+
+# --- regression (review point 2): sequences and functions in witnesses -------
+
+SEQ_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers, Sequences
+VARIABLE seq
+Init == seq = <<>>
+Step == seq' = IF Len(seq) < 3 THEN seq \\o <<1>> ELSE seq
+Next == Step
+Spec == Init /\\ [][Step]_seq
+bounded == Len(seq) <= 3
+====
+"""
+
+SEQ_MODEL = StateModel(
+    states=[ModelItem("state", "seq", "Buffer of sent items.", [Citation(1, 1)])],
+    events=[ModelItem("event", "append", "Appends an item.", [Citation(2, 2)])],
+    invariants=[
+        ModelItem("invariant", "bounded", "the buffer never exceeds 3.",
+                  [Citation(3, 3)]),
+    ],
+    notes="",
+)
+
+
+def test_sequence_witness_via_seq_wrapper_is_falsifiable():
+    """Regression (review point 2, real TLC): a plain JSON array is ALWAYS a
+    set — a sequence/tuple variable needs the reserved {"__seq__": [...]}
+    wrapper (renders <<e1, e2>>). The witness <<1,1,1,1>> falsifies
+    'Len(seq) <= 3' from the initial state."""
+    reply = _reply(SEQ_TLA, "SPECIFICATION Spec\nINVARIANT bounded\n",
+                   witnesses={"bounded": {"seq": {"__seq__": [1, 1, 1, 1]}}})
+    with MockLLMServer(responses=[reply]) as srv:
+        artifacts = build_spec(_client(srv.base_url), SEQ_MODEL, jar=JAR)
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+
+
+FUN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE f
+Init == f = [x \\in 1 .. 2 |-> 0]
+Step == f' = [f EXCEPT ![1] = IF f[1] < 3 THEN f[1] + 1 ELSE f[1]]
+Next == Step
+Spec == Init /\\ [][Step]_f
+values_small == \\A x \\in DOMAIN f : f[x] <= 3
+====
+"""
+
+FUN_MODEL = StateModel(
+    states=[ModelItem("state", "f", "Integer-keyed state function.",
+                      [Citation(1, 1)])],
+    events=[ModelItem("event", "bump", "Increments one entry.",
+                      [Citation(2, 2)])],
+    invariants=[
+        ModelItem("invariant", "values_small", "every value stays <= 3.",
+                  [Citation(3, 3)]),
+    ],
+    notes="",
+)
+
+
+def test_function_witness_via_fun_wrapper_is_falsifiable():
+    """Regression (review point 2, real TLC): an integer-domain function
+    variable needs the reserved {"__fun__": [[k, v], ...]} wrapper (rendered
+    as a function over the integer domain — this TLC build rejects literal
+    keys in plain function literals) — a plain array can never express it.
+    The witness f = [1 |-> 5, 2 |-> 0] falsifies 'values_small' from the
+    initial state."""
+    reply = _reply(FUN_TLA, "SPECIFICATION Spec\nINVARIANT values_small\n",
+                   witnesses={"values_small": {"f": {"__fun__": [[1, 5], [2, 0]]}}})
+    with MockLLMServer(responses=[reply]) as srv:
+        artifacts = build_spec(_client(srv.base_url), FUN_MODEL, jar=JAR)
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+
+
+def test_fun_wrapper_rejects_non_integer_domain():
+    """Regression (review point 2): the function domain is integer — a
+    string key is rejected with clear feedback (form validation, before
+    TLC), not silently mis-encoded."""
+    reply = json.dumps({
+        "tla": FUN_TLA, "cfg": "SPECIFICATION Spec\nINVARIANT values_small\n",
+        "assumptions": [],
+        "witnesses": {"values_small": {"f": {"__fun__": [["a", 5]]}}},
+    })
+    with MockLLMServer(responses=[reply] * 2) as srv:
+        with pytest.raises(SpecValidationError) as exc_info:
+            build_spec(_client(srv.base_url), FUN_MODEL, jar=JAR, max_attempts=2)
+    assert any("domain is integer" in p for p in exc_info.value.problems)
+
+
+# --- regression (review point 5): bypassed eventually detection --------------
+
+SOMEDAY_MODEL = StateModel(
+    states=EVENTUALLY_MODEL.states,
+    events=EVENTUALLY_MODEL.events,
+    invariants=[
+        ModelItem(
+            "invariant", "ack_eventually",
+            "every message is someday acknowledged", [Citation(3, 3)],
+        ),
+    ],
+    notes="",
+)
+
+
+def test_eventually_detection_beyond_keyword_labels_safety_only():
+    """Regression (review point 5, real TLC): keyword detection is lexical
+    and can be bypassed — the marker set is broadened ('someday'/'liveness'
+    /...), and every caught invariant is labelled as a SAFETY CHECK ONLY:
+    it checks the 'done or still pending' form, and liveness (eventual
+    completion) was NOT verified. The bare form is still rejected."""
+    with MockLLMServer(responses=[
+        _reply(BARE_EVENTUALLY_TLA, EVENTUALLY_CFG,
+               witnesses=EVENTUALLY_WITNESS),
+        _reply(DISJUNCTIVE_EVENTUALLY_TLA, EVENTUALLY_CFG,
+               witnesses=EVENTUALLY_WITNESS),
+    ]) as srv:
+        artifacts = build_spec(_client(srv.base_url), SOMEDAY_MODEL, jar=JAR)
+    # 'someday' triggers the gate: the bare completion form is rejected.
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "done or still pending" in feedback
+    # The disjunctive invariant is a safety check only — liveness was not
+    # verified, and the artifacts say so (the report renders them).
+    assert artifacts.liveness_not_verified == ["ack_eventually"]

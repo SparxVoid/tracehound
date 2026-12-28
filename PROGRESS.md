@@ -1227,6 +1227,95 @@ on clean passes).
 
 ---
 
+## Review points 1-5 on the witness gate — fix/falsifiability, 2026-12-28 17:20 (Europe/Oslo) — verified, 177/177 tests
+
+André's five review points on `fix/falsifiability` (no merge), checked
+against the code; only the real problems were fixed, each with a real-TLC
+regression test.
+
+### Assessment
+
+1. **Type correctness — REAL.** Nothing checked a witness against the
+   spec's own well-formedness: a witness outside the declared domains
+   (x = -1 for `x \in Nat`, a string where an int is expected) could count
+   as falsifying whenever it also falsified the invariant. Fix: when the
+   spec defines `TypeOK` and the invariant under test is not `TypeOK`
+   itself, the witness state is checked against TypeOK first (own TLC run,
+   cfg selects TypeOK); an initial-state TypeOK violation rejects the
+   witness as not type-correct (fed back, retried). The spec prompt now
+   requires a `TypeOK` well-formedness predicate.
+2. **Encoding — REAL.** A plain JSON array is always a set; sequences,
+   tuples and integer-domain functions could not be expressed at all, so
+   such variables could never get a valid witness. Fix: reserved wrappers
+   `{"__seq__": [e1, e2]}` → `<<e1, e2>>` and `{"__fun__": [[k1, v1],
+   [k2, v2]]}` → a function over the integer domain. The function renders
+   as `[x \in {k1, k2} |-> CASE x = k1 -> v1 [] ...]` — the domain+CASE
+   form, because this TLC build (tlc2tools 2026.12.26.220436) rejects
+   literal keys in plain function literals (`[1 |-> 5]` is a parse error —
+   verified against the vendored jar; identifier keys and domain forms
+   parse). The prompt documents the wrappers.
+3. **Init rewriting — REAL improvement, adopted.** TLC refuses `INIT`
+   together with `SPECIFICATION` (verified), but `INIT`/`NEXT` cfg fields
+   work: the witness spec now appends a generated `WitnessInit == <conj>`
+   before the module end and the witness cfg selects it with
+   `INIT WitnessInit / NEXT Next / INVARIANT <name>` — the Init body is
+   never edited (appending is robust where regex body surgery is not).
+   Specs without a `Next` operator fall back to the previous Init-body
+   replacement.
+4. **Isolation — NOT a problem.** Each witness run already writes its own
+   cfg with only `INVARIANT <name>` (verified in code and with TLC); one
+   invariant cannot hide another.
+5. **Eventually detection — REAL gap.** Keyword detection is lexical and
+   bypassable, and nothing stated that liveness was not verified. Fix:
+   the marker set is broadened (eventually, eventual, liveness, someday,
+   at some point); every caught invariant expressed in the safety form is
+   recorded as **safety-only** (`SpecArtifacts.liveness_not_verified`) and
+   the reports (md + html) state explicitly that the invariant checks the
+   'done or still pending' safety form only and that liveness (eventual
+   completion) was NOT verified. The lexical limitation stays documented
+   (a liveness claim phrased without a marker word is not caught — the
+   model prompt is the first line of defence).
+
+### Regression tests (5 new, real TLC; 172 → 177)
+
+- `test_witness_violating_typeok_is_rejected_not_falsifying` — x = 7 for
+  `TypeOK == x \in 0 .. 5` is rejected (TypeOK feedback) and retried; the
+  in-domain x = 4 falsifies and is accepted.
+- `test_sequence_witness_via_seq_wrapper_is_falsifiable` — `{"__seq__":
+  [1,1,1,1]}` falsifies `Len(seq) <= 3` from the witness state.
+- `test_function_witness_via_fun_wrapper_is_falsifiable` — `{"__fun__":
+  [[1, 5], [2, 0]]}` falsifies `\A x \in DOMAIN f : f[x] <= 3`.
+- `test_fun_wrapper_rejects_non_integer_domain` — a string key is rejected
+  with clear feedback (form validation), never mis-encoded.
+- `test_eventually_detection_beyond_keyword_labels_safety_only` — 'someday'
+  triggers the gate (bare form rejected); the disjunctive form is recorded
+  as safety-only (`liveness_not_verified == ["ack_eventually"]`).
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/
+177 passed in 244.55s (0:04:04)
+```
+
+TLC probe evidence for point 3: `INIT` + `SPECIFICATION` in one cfg is
+refused by TLC; `INIT WitnessInit / NEXT Next / INVARIANT <name>` starts
+from the witness state and reports the initial-state violation; the
+control run with the original `Spec` is unaffected. Function-literal
+encodings probed against the vendored jar: `[1 |-> 5]`, `["a" |-> 5]`,
+`([1 |-> 5] @@ [2 |-> 0])` all fail to parse; `[x \in {1} |-> 5]`,
+`[a |-> 5]` and the domain+CASE form parse.
+
+### Not yet done
+
+The set1 run with the real local model is **blocked**: the endpoint
+(`http://127.0.0.1:8080/v1`, Qwen4-35B-A3B) requires an API key;
+`TRACEHOUND_API_KEY` is not set at user/machine level and no key is
+available in the workspace. Awaiting André (key or env var) — the run was
+not performed against any other model. Nothing was tuned against set1.
+
+---
+
 
 
 

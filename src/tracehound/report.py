@@ -183,6 +183,16 @@ def _spec_section(record: RunRecord) -> str:
         for claim in not_checked:
             lines.append(f"- {claim}")
         lines.append("")
+    liveness_nv = getattr(artifacts, "liveness_not_verified", None) or []
+    if liveness_nv:
+        lines.append("**Liveness NOT verified — safety checks only:**")
+        lines.append("")
+        for name in liveness_nv:
+            lines.append(
+                f"- `{name}`: checked in the 'done or still pending' safety form "
+                "only — the eventual-completion (liveness) claim was NOT verified"
+            )
+        lines.append("")
     vacuity_reasons = getattr(artifacts, "vacuity_reasons", None) or []
     if vacuity_reasons:
         if getattr(artifacts, "vacuous", False):
