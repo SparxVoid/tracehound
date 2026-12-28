@@ -1401,6 +1401,39 @@ are therefore verified by construction and mock-server runs only.
 
 ---
 
+## reply.txt in every spec attempt — fix/spec-diagnostics, 2026-12-28 20:22 (Europe/Oslo) — verified, 185/185 tests
+
+Follow-up review point on the attempt log: the raw model reply is now saved
+as `reply.txt` in EVERY attempt directory — also when `.tla`/`.cfg` could
+be extracted. Witnesses and assumptions live only in the reply, so they
+were lost from the run directory when the witness gate failed and the
+attempt was retried (the extracted `.tla`/`.cfg` survived, the witness
+JSON did not).
+
+`_write_attempt_files` no longer gates `reply.txt` on "no spec extracted";
+the helper and `build_spec` docstrings state the rule. What is sent to the
+model is untouched — the byte-identical request test still passes.
+
+### Regression test (1 new, real TLC + mock LLM server; 184 → 185)
+
+- `test_reply_txt_is_saved_in_every_attempt_even_when_spec_is_extracted` —
+  attempt 1: valid spec, witness does not falsify (gate fails → retry),
+  non-empty assumptions; attempt 2: valid witness. Both attempt dirs hold
+  `Model.tla`, `Model.cfg` AND `reply.txt` byte-identical to the raw
+  reply; attempt-01's `reply.txt` preserves the failed gate's witness
+  (`"retries": 0`) and the assumptions.
+
+RED confirmed first: `FileNotFoundError` for `attempt-01/reply.txt`.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+185 passed in 256.27s (0:04:16)
+```
+
+---
+
 
 
 

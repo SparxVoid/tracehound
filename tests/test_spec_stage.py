@@ -1373,6 +1373,43 @@ def test_failed_spec_stage_still_saves_every_attempt(tmp_path):
         assert not (d / "Model.tla").exists()
 
 
+def test_reply_txt_is_saved_in_every_attempt_even_when_spec_is_extracted(tmp_path):
+    """Regression (spec diagnostics): the raw reply is saved as reply.txt in
+    EVERY attempt directory — also when .tla/.cfg could be extracted.
+    Witnesses and assumptions live only in the reply: when the witness gate
+    fails, that attempt's witness JSON and assumptions would otherwise be
+    lost from the run directory. What is sent to the model is untouched."""
+    attempts_dir = tmp_path / "spec" / "attempts"
+    # attempt 1: valid spec, but the witness does not falsify (the gate
+    # fails -> retry), plus a non-empty assumptions list.
+    reply1 = _reply(
+        VALID_TLA,
+        assumptions=["retries counts the send attempts."],
+        witnesses={"bounded": {"retries": 0}},
+    )
+    # attempt 2: valid witness -> the gate passes.
+    reply2 = _reply(VALID_TLA, witnesses={"bounded": {"retries": 4}})
+    with MockLLMServer(responses=[reply1, reply2]) as srv:
+        artifacts = build_spec(
+            _client(srv.base_url), MODEL, jar=JAR, attempts_dir=attempts_dir
+        )
+    assert artifacts.attempts == 2
+    assert artifacts.tlc_status == "pass"
+    assert artifacts.witness_results[0]["status"] == "falsifiable"
+    for i, reply in ((1, reply1), (2, reply2)):
+        d = attempts_dir / f"attempt-{i:02d}"
+        # the spec is extracted as before...
+        assert (d / "Model.tla").read_text(encoding="utf-8") == VALID_TLA
+        assert (d / "Model.cfg").read_text(encoding="utf-8") == VALID_CFG
+        # ...and the raw reply is saved alongside it.
+        assert (d / "reply.txt").read_text(encoding="utf-8") == reply
+    # the reply-only information is preserved: the failed gate's witness
+    # and the assumptions.
+    a1 = (attempts_dir / "attempt-01" / "reply.txt").read_text(encoding="utf-8")
+    assert '"retries": 0' in a1
+    assert "retries counts the send attempts." in a1
+
+
 # --- regression (report honesty): not_needed is for violated invariants only --
 
 

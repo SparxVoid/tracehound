@@ -1262,8 +1262,10 @@ def _write_attempt_files(
     unmodified.
 
     The .tla/.cfg exactly as the model produced them (saved even when
-    validation or TLC rejects the candidate — that is the point), or the
-    raw reply when no structured spec could be extracted from it.
+    validation or TLC rejects the candidate — that is the point), and the
+    raw reply as reply.txt ALWAYS: witnesses and assumptions live only in
+    the reply, so they would otherwise be lost from the run directory
+    (e.g. when the witness gate fails and the attempt is retried).
     """
     log_dir.mkdir(parents=True, exist_ok=True)
     tla = payload.get("tla") if isinstance(payload, dict) else None
@@ -1276,8 +1278,7 @@ def _write_attempt_files(
         (log_dir / f"{module_name}.tla").write_text(tla, encoding="utf-8")
     if cfg is not None:
         (log_dir / f"{module_name}.cfg").write_text(cfg, encoding="utf-8")
-    if tla is None and cfg is None:
-        (log_dir / "reply.txt").write_text(reply, encoding="utf-8")
+    (log_dir / "reply.txt").write_text(reply, encoding="utf-8")
 
 
 def _write_attempt_tlc_outputs(log_dir: Path, results: list[dict]) -> None:
@@ -1700,11 +1701,11 @@ def build_spec(
 
     When ``attempts_dir`` is given, every attempt is persisted there for
     diagnostics — the raw ``.tla``/``.cfg`` exactly as the model produced
-    them (or the raw reply when no spec could be extracted), and the FULL
-    TLC output of every run of the attempt (per-invariant check runs and
-    witness-gate runs). The files are written as the attempts proceed, so
-    they exist even when the stage fails; saving them never changes what
-    is sent to the model.
+    them, the raw reply as ``reply.txt`` (always: witnesses and assumptions
+    live only in it), and the FULL TLC output of every run of the attempt
+    (per-invariant check runs and witness-gate runs). The files are
+    written as the attempts proceed, so they exist even when the stage
+    fails; saving them never changes what is sent to the model.
     """
     if not model.invariants:
         return SpecArtifacts(
