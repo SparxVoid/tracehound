@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .config import Config, ConfigError
+from .html_report import render_index_html, render_report_html
 from .pipeline import run_pipeline
 from .report import render_report
 from .repro import pytest_available
@@ -53,6 +54,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     report_path = record.run_dir / "report.md"
     report_path.write_text(render_report(record), encoding="utf-8")
+    # The HTML presentation: report.html next to report.md, and the runs
+    # index regenerated AFTER this run's page exists (the index links it).
+    html_path = record.run_dir / "report.html"
+    html_path.write_text(render_report_html(record), encoding="utf-8")
+    index_path = Path(args.runs_dir) / "index.html"
+    index_path.write_text(render_index_html(Path(args.runs_dir)), encoding="utf-8")
 
     findings = record.findings or ([record.finding] if record.finding else [])
     summary = ", ".join(
@@ -64,6 +71,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  stages: " + ", ".join(f"{k}={v.get('status')}" for k, v in record.stages.items()))
     print(f"  finding: {summary or 'unknown'}")
     print(f"  report: {report_path}")
+    print(f"  html: {html_path}")
+    print(f"  index: {index_path}")
     if record.error:
         print(f"  error: {record.error}", file=sys.stderr)
         return EXIT_PIPELINE_FAILED

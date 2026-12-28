@@ -48,8 +48,13 @@ small and focused on one job.
    against the *original* source in an isolated child process and evaluates
    the check with a small allowlisted evaluator — no `eval`, no assignment,
    no other calls.
-5. **Report** (`tracehound.report`): `runs/<id>/report.md` summarizes the
-   model, the spec, the TLC result, the reproduction plan and its verdict.
+5. **Report** (`tracehound.report`, `tracehound.html_report`):
+   `runs/<id>/report.md` summarizes the model, the spec, the TLC result, the
+   reproduction plan and its verdict. Every run also gets
+   `runs/<id>/report.html` — self-contained (inline CSS, no scripts, no
+   external resources, no server), ordered verdict → check expression →
+   executed steps → assumptions → spec and model (collapsed) — and
+   `runs/index.html` lists every run with verdict, module and duration.
 
 ### Finding status
 
@@ -193,8 +198,9 @@ relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300),
 tracehound run <path-to-python-module>
 ```
 
-writes `runs/<id>/report.md` plus all intermediates. See PROGRESS.md for
-the actual verified behavior of each milestone.
+writes `runs/<id>/report.md`, `runs/<id>/report.html` and `runs/index.html`
+plus all intermediates. See PROGRESS.md for the actual verified behavior of
+each milestone.
 
 ## Repository layout
 

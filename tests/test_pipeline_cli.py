@@ -116,7 +116,8 @@ def _set_env(monkeypatch, base_url: str) -> None:
 
 
 def _run_dir(runs_dir: Path) -> Path:
-    dirs = list(runs_dir.iterdir())
+    # runs/index.html lives next to the run dirs — count directories only.
+    dirs = [p for p in runs_dir.iterdir() if p.is_dir()]
     assert len(dirs) == 1, f"expected exactly one run dir, got {dirs}"
     return dirs[0]
 
@@ -444,7 +445,7 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
         jar = Path(__file__).resolve().parents[1] / "tools" / "tla2tools.jar"
         exit_code = main(["run", str(source), "--runs-dir", "relruns", "--jar", str(jar)])
     assert exit_code == 0
-    run_dirs = list((tmp_path / "relruns").iterdir())
+    run_dirs = [p for p in (tmp_path / "relruns").iterdir() if p.is_dir()]
     assert len(run_dirs) == 1
     record = json.loads((run_dirs[0] / "pipeline.json").read_text(encoding="utf-8"))
     assert record["finding"]["kind"] == "confirmed"
@@ -532,7 +533,7 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
         _set_env(monkeypatch, srv.base_url)
         exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
     assert exit_code == 0
-    run_dir = next(runs_dir.iterdir())
+    run_dir = next(p for p in runs_dir.iterdir() if p.is_dir())
     record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
     assert record["finding"]["kind"] == "confirmed"
     assert record["finding"]["invariant"] == "upper_bound"
@@ -622,7 +623,7 @@ def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
         _set_env(monkeypatch, srv.base_url)
         exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
     assert exit_code == 0
-    run_dir = next(runs_dir.iterdir())
+    run_dir = next(p for p in runs_dir.iterdir() if p.is_dir())
     record = json.loads((run_dir / "pipeline.json").read_text(encoding="utf-8"))
     kinds = {f["invariant"]: f["kind"] for f in record["findings"]}
     assert kinds == {"upper_seven": "confirmed", "invented": "observation"}
@@ -737,10 +738,47 @@ def test_llm_timeout_reported_cleanly(tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("TRACEHOUND_LLM_TIMEOUT", "0.3")
         exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
     assert exit_code == 1
-    run_dir = next(runs_dir.iterdir())
+    run_dir = next(p for p in runs_dir.iterdir() if p.is_dir())
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "timed out" in report
     assert "Traceback" not in report
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
     assert "Traceback" not in captured.out
+
+
+# --- feat/html-report: report.html + runs/index.html --------------------------
+
+
+def test_cli_writes_html_report_and_index(tmp_path, monkeypatch):
+    """Every run writes report.html next to report.md (self-contained, fixed
+    section order, the check marked as model-written), and the CLI keeps
+    runs/index.html listing all runs with verdict, module and duration."""
+    source = _write_source(tmp_path, BUGGY_SOURCE)
+    runs_dir = tmp_path / "runs"
+    responses = [
+        json.dumps(MODEL_JSON),
+        VERIFY_ACCEPT,
+        json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": []}),
+        json.dumps(REPRO_PLAN),
+    ]
+    with MockLLMServer(responses=responses) as srv:
+        _set_env(monkeypatch, srv.base_url)
+        exit_code = main(["run", str(source), "--runs-dir", str(runs_dir)])
+    assert exit_code == 0
+    run_dir = _run_dir(runs_dir)
+    html = (run_dir / "report.html").read_text(encoding="utf-8")
+    assert "CONFIRMED" in html
+    assert "written by the model, read this" in html
+    assert "not (r1 and r2 and r3 and r4)" in html  # the check expression
+    assert "success_bound" in html
+    assert "send()" in html  # the executed steps (timeline)
+    assert "<script" not in html
+    assert html.count("<details>") == 2  # spec + model, collapsed
+    assert "<details open" not in html
+    index = (runs_dir / "index.html").read_text(encoding="utf-8")
+    assert run_dir.name in index
+    assert "retry_counter" in index  # module
+    assert "CONFIRMED" in index  # verdict
+    import re
+    assert re.search(r"\d+h \d+dm|\d+m \d+s|\d+s", index)  # duration

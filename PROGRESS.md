@@ -986,6 +986,62 @@ $ .venv/Scripts/python.exe -m pytest tests/
 
 ---
 
+## HTML report: report.html per run + runs/index.html — feat/html-report, 2026-12-28 07:50 (Europe/Oslo) — verified, 155/155 tests
+
+Every run now writes `runs/<id>/report.html` next to `report.md`, and the
+CLI regenerates `runs/index.html` after each run: every run with verdict,
+module and duration, newest first. Fixed page order (André): verdict and
+broken promise -> the check expression, marked "written by the model, read
+this" -> the executed steps as a timeline -> assumptions -> TLA+ spec and
+model, collapsed (`<details>`, no JS). Self-contained: inline CSS only, no
+scripts, no external resources, no server. Every piece of model and source
+text goes through `html.escape` (`_esc`) — nothing the LLM or the analyzed
+source wrote can become markup. Verdict logic untouched: labels are reused
+from `report._VERDICT_LABEL`; the renderer only presents what `pipeline.py`
+decided. The index tolerates runs without `pipeline.json` (verdict UNKNOWN,
+duration never fabricated) and links report.html, falling back to report.md
+for older runs.
+
+### Changes
+
+- `src/tracehound/html_report.py` (new): `render_report_html`,
+  `render_index_html`; every value escaped; durations parsed from the run
+  stamps.
+- `src/tracehound/cli.py`: writes report.html + regenerates the index after
+  each run (the index is rendered after the run page exists — it links it);
+  prints both paths.
+- `tests/test_html_report.py` (new, 5 tests): escaping (hostile invariant/
+  description/check/steps/model/tla/assumptions/source path), fixed page
+  order, self-containment + collapsed sections, index rows (verdict/module/
+  duration/order/link fallback/escaping/missing pipeline.json), empty runs
+  dir.
+- `tests/test_pipeline_cli.py`: e2e — the CLI writes report.html (check
+  marked, timeline, collapsed sections, no scripts) + index.html (verdict,
+  module, duration); run-dir helpers now filter `iterdir()` by `is_dir()`
+  (the index lives next to the run dirs).
+- `tests/test_demo_e2e.py`: same helper filter + html/index assertions.
+- `README.md`: report stage + usage sections.
+
+### Verification (real commands + output, Europe/Oslo)
+
+```text
+$ .venv/Scripts/python.exe -m pytest tests/test_html_report.py -v
+5 passed in 0.25s
+
+$ .venv/Scripts/python.exe -m pytest tests/
+155 passed in 113.48s (0:01:53)
+```
+
+Visual acceptance (real browser, real run data — 20261228-062405-984f07,
+mod_f CONFIRMED): DOM section order verified live (Verdict -> Check
+expression -> badge -> Executed steps -> Assumptions -> TLA+ spec -> Model);
+screenshots of top/middle/bottom + the index inspected — CONFIRMED banner,
+promise blockquote, "written by the model, read this" badge, dark check
+block, dotted timeline, assumptions list, both collapsed sections and the
+index row (mod_f / CONFIRMED / 3m 55s) all render clean; no visual defects.
+
+---
+
 
 
 

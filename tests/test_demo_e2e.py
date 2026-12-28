@@ -148,7 +148,8 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
         exit_code = main(["run", str(DEMO_SOURCE), "--runs-dir", str(runs_dir)])
 
     assert exit_code == 0, "pipeline should complete"
-    run_dirs = list(runs_dir.iterdir())
+    # runs/index.html lives next to the run dirs — count directories only.
+    run_dirs = [p for p in runs_dir.iterdir() if p.is_dir()]
     assert len(run_dirs) == 1
     run_dir = run_dirs[0]
 
@@ -189,3 +190,14 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
     # the demo module itself was not modified by the run
     original = DEMO_SOURCE.read_text(encoding="utf-8")
     assert "BUG: no de-duplication" in original
+
+    # HTML presentation: report.html next to report.md; the index lists the
+    # run. Self-contained; the environment assumption reaches the page.
+    assert (run_dir / "report.html").is_file()
+    html_page = (run_dir / "report.html").read_text(encoding="utf-8")
+    assert "acked_not_pending" in html_page
+    assert "previously sent" in html_page
+    assert "<script" not in html_page
+    assert html_page.count("<details>") == 2
+    index = (runs_dir / "index.html").read_text(encoding="utf-8")
+    assert run_dir.name in index
