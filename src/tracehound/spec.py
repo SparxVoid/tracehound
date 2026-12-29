@@ -1627,9 +1627,11 @@ def _written_variables(tla: str) -> set[str]:
 def _action_body(tla: str, name: str) -> str | None:
     """Text of the action definition ``name == ...`` (up to the next
     top-level definition or the module end — the same heuristic as
-    _invariant_body). None when the tla does not define the operator."""
+    _invariant_body). The definition may be parameterized ('Send(id) ==').
+    None when the tla does not define the operator."""
     m = re.search(
-        rf"^{re.escape(name)}\s*==(.*?)(?=^\w+(?:\s*\([^)]*\))?\s*==|^====|\Z)",
+        rf"^{re.escape(name)}\s*(?:\([^)]*\))?\s*=="
+        rf"(.*?)(?=^\w+(?:\s*\([^)]*\))?\s*==|^====|\Z)",
         tla, re.M | re.S,
     )
     return m.group(1) if m else None
@@ -1644,30 +1646,66 @@ def _norm_tuple(content: str) -> str:
     return re.sub(r"\s+", "", s)
 
 
+def _action_branches(body: str) -> list[str]:
+    """Top-level conjuncts/disjuncts of an action body — the branches whose
+    primed assignments decide whether the action can change state.
+    Depth-aware: splits on top-level '/\\' first, then '\\/'; comments and
+    redundant outer parentheses are stripped from each branch. An
+    assignment nested inside an IF or a set comprehension is NOT a
+    top-level branch — such a body yields no assignable branch and the
+    caller treats it as undecidable."""
+    branches: list[str] = []
+
+    def _collect(expr: str) -> None:
+        expr = _strip_outer_parens(_strip_comments(expr).strip())
+        if not expr:
+            return
+        subs = _split_top_level(expr, "/\\")
+        if subs is None:
+            subs = _split_top_level(expr, "\\/")
+        if subs is None:
+            branches.append(expr)
+            return
+        for s in subs:
+            _collect(s)
+
+    _collect(body)
+    return branches
+
+
 def _action_can_change_state(tla: str, name: str, declared: set[str]) -> bool:
-    """Structural: can this action's DEFINITION change any declared
-    variable?
+    """Is a change POSITIVELY SHOWN for this action's definition?
 
     TLC's coverage 'changed' counter counts transitions to NEW states, so
     an action whose successors are all already-seen (a reset back to Init)
-    shows 0 there — a property of the explored state space, not of the
-    action. The genuine vacuity signal is an action that really never
-    changes any variable: no primed assignment at all (TRUE / UNCHANGED
-    only), or every primed assignment is the identity ('v' = v, or a tuple
-    assigned to itself). An unknown shape is reported as able to change —
-    the reset fix must never suppress a signal it cannot decide.
+    shows 0 there — TLC cannot decide from coverage whether such an action
+    CAN change: a reset and a real no-op both show 0:n (verified with a
+    probe, see PROGRESS.md). The definition is therefore analysed as a
+    fallback, but only a POSITIVELY SHOWN change may suppress the vacuity
+    problem: an action whose every top-level primed assignment is the
+    identity ('v' = v, or a tuple assigned to itself), or that has no
+    primed assignment at all (TRUE / UNCHANGED only), really never changes
+    a declared variable. An UNDECIDABLE shape — no definition found, an
+    assignment nested inside an IF/comprehension, a malformed branch — is
+    NOT a positive showing: it returns False and the vacuity check flags
+    the action exactly as before the reset fix. A reset back to Init
+    (x' = 0) IS a positive showing and stays accepted.
     """
     body = _action_body(tla, name)
     if body is None:
-        return True
-    # Primed single-variable assignments: 'v' = <rhs> or 'v' \in <rhs>.
-    for m in re.finditer(r"\b(\w+)'\s*(?:=|\\in)\s*(.*)$", body, re.M):
-        var, rhs = m.group(1), m.group(2).strip()
-        if var in declared and rhs != var:
-            return True
-    # Primed tuples: identity iff the tuple content is unchanged.
-    for m in re.finditer(r"<<(.*?)>>'\s*(?:=|\\in)\s*(.*)$", body, re.M):
-        if _norm_tuple(m.group(1)) != _norm_tuple(m.group(2)):
+        return False  # undecidable: never suppress a signal it cannot show
+    for branch in _action_branches(body):
+        # Primed single-variable assignment: 'v' = <rhs> or 'v' \in <rhs>.
+        m = re.fullmatch(r"(\w+)'\s*(?:=|\\in)\s*(.+)", branch, re.DOTALL)
+        if m:
+            var = m.group(1)
+            rhs = _strip_outer_parens(m.group(2).strip())
+            if var in declared and _norm(rhs) != var:
+                return True  # a change is positively shown
+            continue
+        # Primed tuple assignment: identity iff the tuple content is unchanged.
+        m = re.fullmatch(r"<<(.*?)>>'\s*(?:=|\\in)\s*(.+)", branch, re.DOTALL)
+        if m and _norm_tuple(m.group(1)) != _norm_tuple(m.group(2)):
             return True
     return False
 

@@ -1567,9 +1567,11 @@ SendId(id) == /\\ id \\in {1, 2}
 def test_action_can_change_state_is_structural():
     """Unit level (vacuity fix): 'can change state' is decided from the
     action's DEFINITION, not from TLC's coverage counter (Reset and a real
-    no-op show the same 0:n). An action whose every primed assignment is
-    the identity (or UNCHANGED / TRUE only) really never changes any
-    variable; anything else can. An unknown shape is never suppressed."""
+    no-op show the same 0:n). An action whose every top-level primed
+    assignment is the identity (or UNCHANGED / TRUE only) really never
+    changes any variable. Only a POSITIVELY SHOWN change returns True; an
+    undecidable shape (no definition found) returns False so the vacuity
+    check flags it — the conservative default, as before the reset fix."""
     from tracehound.spec import _action_can_change_state
 
     declared = {"x", "y"}
@@ -1580,7 +1582,65 @@ def test_action_can_change_state_is_structural():
     assert _action_can_change_state(STRUCT_TLA, "BumpTuple", declared) is True
     assert _action_can_change_state(STRUCT_TLA, "IdentTuple", declared) is False
     assert _action_can_change_state(STRUCT_TLA, "SendId", declared) is True
-    assert _action_can_change_state(STRUCT_TLA, "Missing", declared) is True
+    # undecidable (no definition found) -> False -> the vacuity check flags it
+    assert _action_can_change_state(STRUCT_TLA, "Missing", declared) is False
+
+
+# A no-op written three ways the old rhs extraction misread as changing.
+NOOP_SHAPES_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLES x, y
+Init == /\\ x = 0
+        /\\ y = 0
+NoopLine == /\\ x' = x /\\ y' = y
+NoopComment == /\\ x' = x  \\* unchanged
+NoopParens == (x' = x) /\\ UNCHANGED y
+====
+"""
+
+
+def test_noop_shapes_are_reported_never_changed_state():
+    """Regression (vacuity): no-op actions written in these three shapes
+    really never change any variable and MUST be reported as 'never
+    changed state' — two conjuncts on one line, a trailing comment, and
+    parentheses. The old rhs extraction read the rest of the line as the
+    value and misjudged all three as changing. Only a positively shown
+    change may suppress the vacuity problem; an undecidable shape is
+    flagged (a reset back to Init — x' = 0 — is still accepted)."""
+    from tracehound.spec import _action_can_change_state, _vacuity_problems
+    from tracehound.tlc import TlcResult
+
+    declared = {"x", "y"}
+    for name in ("NoopLine", "NoopComment", "NoopParens"):
+        assert (
+            _action_can_change_state(NOOP_SHAPES_TLA, name, declared) is False
+        ), name
+
+    # and the vacuity check reports them: each fires but never reaches a
+    # new state (a no-op's successors are the current state — already seen)
+    result = TlcResult(
+        status="pass",
+        exit_code=0,
+        invariant=None,
+        trace=[],
+        errors=[],
+        output="",
+        coverage={
+            "actions": {
+                "NoopLine": (0, 4),
+                "NoopComment": (0, 4),
+                "NoopParens": (0, 4),
+            },
+            "variables": {"x": 4, "y": 4},
+        },
+    )
+    problems = _vacuity_problems(result, NOOP_SHAPES_TLA)
+    for name in ("NoopLine", "NoopComment", "NoopParens"):
+        assert any(name in p and "never changed state" in p for p in problems), (
+            name,
+            problems,
+        )
 
 
 # --- regression (spec prompt): constructor + sentinel rules -------------------

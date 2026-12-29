@@ -1519,6 +1519,63 @@ reproduced locally.
 
 ---
 
+## No-op shapes are "never changed state" (conservative vacuity) — fix/spec-feedback, 2026-12-29 06:31 (Europe/Oslo) — verified, 191/191 tests
+
+André (2026-12-29): `_action_can_change_state` accepted real no-op actions
+written three ways — two conjuncts on one line (`/\ x' = x /\ y' = y`), a
+trailing comment (`/\ x' = x  \* unchanged`), and parentheses
+(`(x' = x) /\ UNCHANGED y`). All returned True (can change → vacuity
+suppressed); they must be reported as "never changed state". A reset back
+to Init (x' = 0) must still be accepted.
+
+### Root cause
+
+The rhs extraction `(.*)$` captured to END OF LINE, so it swallowed the
+sibling conjunct, the comment, or the closing paren into the value: an
+identity assignment's rhs looked non-identity → misjudged as "can change".
+
+### Fix (text analysis kept — conservative, per André's guidance)
+
+TLC cannot decide this from coverage: a reset and a real no-op both show
+`0:n` (the `changed` counter counts transitions to NEW states — probe,
+previous entry). So the definition is analysed, but only a POSITIVELY SHOWN
+change may suppress the vacuity problem:
+
+- `_action_body` now matches parameterized definitions (`SendId(id) ==`),
+  which it previously missed (SendId only "passed" via the body-None path).
+- New `_action_branches`: depth-aware split of the body into top-level
+  conjuncts/disjuncts (`/\` first, then `\/`), stripping comments and
+  redundant outer parentheses from each branch.
+- `_action_can_change_state` rewritten: True only when a top-level primed
+  assignment is non-identity (`v' = <rhs≠v>` or a tuple not assigned to
+  itself). Identity / UNCHANGED / TRUE-only AND every undecidable shape
+  (no definition found, an assignment nested in an IF/comprehension) return
+  False → the vacuity check flags them, exactly as before the reset fix.
+
+### Tests (1 new, RED confirmed first; 1 updated to the new contract)
+
+- `test_noop_shapes_are_reported_never_changed_state` — the three shapes
+  return False AND the vacuity check (synthesized coverage 0:4) reports
+  "never changed state" for each. RED first: `NoopLine` returned True.
+- `test_action_can_change_state_is_structural` — the `Missing` (no
+  definition) assertion flips True → False: under the conservative contract
+  an undecidable shape is flagged, not suppressed. Spec-driven change, not a
+  weakening; every other assertion (Reset/Noop/Stut/Mixed/BumpTuple/
+  IdentTuple/SendId) is unchanged and still passes. Reset (x' = 0) stays
+  accepted; the end-to-end reset and VACUOUS_TLA tests are untouched.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+191 passed in 275.68s (0:04:35)
+```
+
+eval/ untouched; no existing test weakened; mock LLM server only. Not
+verified against a live model (TRACEHOUND_* still unset — André's choice).
+
+---
+
 
 
 
