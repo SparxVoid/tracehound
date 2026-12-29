@@ -53,6 +53,20 @@ bounded == retries <= 3
 ====
 """
 
+# A genuine PARSE error (stray '@'): SANY reports '***Parse Error***' with the
+# offending token's line/column ABOVE the '*** Errors:' block.
+PARSE_BROKEN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = retries + 1 @
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == retries <= 3
+====
+"""
+
 INFINITE_TLA = """\
 ---- MODULE Model ----
 EXTENDS Integers
@@ -134,6 +148,23 @@ def test_tlc_error_is_fed_back_and_fixed():
     feedback = srv.requests[1]["body"]["messages"][-1]["content"]
     assert "TLC reported errors" in feedback
     assert "Unknown operator" in feedback or "Parsing or semantic analysis failed" in feedback
+
+
+def test_parse_error_feedback_includes_line_and_column():
+    """Regression (447ee33): SANY reports a parse/lexical error as
+    '***Parse Error***' with the offending token's line and column ABOVE the
+    '*** Errors:' block, so an error region that starts at '*** Errors:'
+    showed the model only the generic 'Could not parse module' line. The
+    feedback must carry the parse detail (verified against REAL TLC output):
+    the 'Encountered ... at line X, column Y' text."""
+    with MockLLMServer(responses=[_reply(PARSE_BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "Encountered" in feedback
+    assert "column" in feedback
+    # the generic message is still present, but no longer the only thing seen
+    assert "Could not parse module" in feedback
 
 
 def test_timeout_is_fed_back_as_unbounded_state_space():

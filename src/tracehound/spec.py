@@ -1769,17 +1769,28 @@ def _vacuity_problems(result: TlcResult, tla: str) -> list[str]:
 # the statistics never push the error block out (the model could not see
 # the exception text and source positions it needed to fix the spec).
 
-_ERROR_MARK_RE = re.compile(r"^(?:Error: |\*\*\* Errors:)")
+_ERROR_MARK_RE = re.compile(
+    r"^(?:Error: |\*\*\* Errors: |\*\*\*Parse Error\*\*\*)"
+)
 _STATS_MARK_RE = re.compile(
     r"^(?:The coverage statistics at |\d+ states generated|End of statistics\.)"
 )
 
 
 def _error_region(output: str) -> str:
-    """TLC's error-reporting region: from the first error-marker line
-    ('*** Errors:' detail block or 'Error:' line) to the first statistics
-    marker ('The coverage statistics at ...', 'N states generated',
-    'End of statistics.') or the end of the output.
+    """TLC's error-reporting region: from the first error-marker line to the
+    first statistics marker ('The coverage statistics at ...', 'N states
+    generated', 'End of statistics.') or the end of the output.
+
+    The start marker is one of:
+      - '***Parse Error***' — SANY's parse/lexical error header. The
+        offending token's line and column ('Encountered "..." at line X,
+        column Y') are printed RIGHT BELOW it and ABOVE the '*** Errors:'
+        block, so the region must start here or the model only sees the
+        generic 'Could not parse module ...' line (regression from 447ee33).
+      - '*** Errors:' — the structured error-detail block (semantic errors
+        carry their line/col beneath it).
+      - 'Error:' — a bare TLC error line.
 
     Everything TLC prints under an error is part of the region — the
     exception text, the source positions, the nested-expression positions —
