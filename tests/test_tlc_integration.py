@@ -126,5 +126,31 @@ def test_multivariable_violation_real_tlc(tmp_path):
     assert result.trace[-1].vars == {"x": "3", "y": "0"}
 
 
+def test_terminal_state_passes_with_deadlock_check_disabled(tmp_path):
+    """A Python object legitimately reaches terminal states (e.g. a
+    cancelled order where no further call changes state): this spec has a
+    reachable terminal state and a holding invariant. run_tlc disables
+    TLC's deadlock checking ('-deadlock', verified against
+    tla2tools.jar: 'When -deadlock is specified, DO NOT CHECK FOR
+    DEADLOCK'), so TLC must report a pass — not 'Error: Deadlock
+    reached', which would waste spec attempts."""
+    _prepare(tmp_path, "Terminal")
+    result = run_tlc(tmp_path, "Terminal", jar=JAR, workdir=tmp_path)
+    assert result.status == "pass", result.output[-2000:]
+    assert "Deadlock" not in result.output
+
+
+def test_terminal_state_with_violated_invariant_still_reports(tmp_path):
+    """Disabling deadlock checking must not hide violations: the same
+    terminal-state spec with a violated invariant still reports the
+    violation with its counterexample trace."""
+    _prepare(tmp_path, "TerminalViolating")
+    result = run_tlc(tmp_path, "TerminalViolating", jar=JAR, workdir=tmp_path)
+    assert result.status == "violation", result.output[-2000:]
+    assert result.exit_code == 12
+    assert result.invariant == "Inv"
+    assert result.trace  # the counterexample trace is still parsed
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

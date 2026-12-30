@@ -1,0 +1,27 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 58 and seed -1470241366392606472 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 32024] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\Users\User\AppData\Local\hermes\profiles\developer\cache\scratch\tlc-probe\Btilde.tla
+***Parse Error***
+Was expecting "==== or more Module body"
+Encountered "~" at line 9, column 9 and token "\\" 
+
+Residual stack trace follows:
+Module definition starting at line 1, column 1.
+
+
+Fatal errors while parsing TLA+ spec in file Btilde
+
+In module Btilde
+
+Could not parse module Btilde from file Btilde.tla
+*** Errors: 1
+
+In module Btilde
+
+Could not parse module Btilde from file Btilde.tla
+
+
+
+Starting... (2026-12-30 15:06:52)
+Error: Parsing or semantic analysis failed.
+Finished in 00s at (2026-12-30 15:06:52)

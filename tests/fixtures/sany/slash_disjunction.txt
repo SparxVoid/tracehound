@@ -1,0 +1,35 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 122 and seed -2824537794222195265 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 29964] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\Users\User\AppData\Local\hermes\profiles\developer\cache\scratch\tlc-probe\Slash.tla
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\Integers.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\_TLCTrace.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\Naturals.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\TLC.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\TLCExt.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\Sequences.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-1507510581235773257\FiniteSets.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module Slash
+Semantic errors:
+
+*** Errors: 2
+
+line 9, col 28 to line 9, col 28 of module Slash
+
+Could not find declaration or definition of symbol '/'.
+
+
+line 9, col 8 to line 9, col 45 of module Slash
+
+Couldn't resolve infix operator symbol `/'.
+
+
+Starting... (2026-12-30 15:06:51)
+Error: Parsing or semantic analysis failed.
+Finished in 00s at (2026-12-30 15:06:51)

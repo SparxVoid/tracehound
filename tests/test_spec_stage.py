@@ -67,6 +67,34 @@ bounded == retries <= 3
 ====
 """
 
+# Operator mistakes the model actually makes (it repeats them across
+# attempts): "/" where "\/" (disjunction) is meant, and "\~" where "~"
+# (negation) is meant. The REAL TLC output these produce is captured in
+# tests/fixtures/sany/ and pins the hint matcher.
+SLASH_BROKEN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == (retries <= 3) / (retries >= 0)
+====
+"""
+
+BTILDE_BROKEN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == \\~(retries > 3)
+====
+"""
+
 INFINITE_TLA = """\
 ---- MODULE Model ----
 EXTENDS Integers
@@ -165,6 +193,72 @@ def test_parse_error_feedback_includes_line_and_column():
     assert "column" in feedback
     # the generic message is still present, but no longer the only thing seen
     assert "Could not parse module" in feedback
+
+
+def test_slash_disjunction_gets_a_specific_hint():
+    """'/' written where '\\/' (disjunction) is meant: the feedback keeps
+    the FULL error region AND appends a short hint — line and column, the
+    offending operator, the correct TLA+ operator."""
+    with MockLLMServer(responses=[_reply(SLASH_BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    # the full error region is kept as it is today
+    assert "Couldn't resolve infix operator symbol" in feedback
+    hints = [ln for ln in feedback.splitlines() if ln.startswith("hint")]
+    assert len(hints) == 1
+    assert "line 8" in hints[0] and "col" in hints[0]
+    assert "'/'" in hints[0] and "\\/" in hints[0]
+
+
+def test_bslash_tilde_negation_gets_a_specific_hint():
+    """'\\~' written where '~' (negation) is meant: same — the full error
+    region plus a short hint with the position, the offending operator and
+    the correct TLA+ operator."""
+    with MockLLMServer(responses=[_reply(BTILDE_BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    # the full error region is kept as it is today
+    assert "Encountered" in feedback
+    hints = [ln for ln in feedback.splitlines() if ln.startswith("hint")]
+    assert len(hints) == 1
+    assert "line 8" in hints[0] and "col" in hints[0]
+    assert "~" in hints[0] and "backslash" in hints[0]
+
+
+def test_unrelated_error_gets_no_operator_hint():
+    """No hint may be added for unrelated errors: an undeclared symbol
+    (BROKEN_TLA) is not one of the two operator mistakes."""
+    with MockLLMServer(responses=[_reply(BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "TLC reported errors" in feedback
+    assert not any(ln.startswith("hint") for ln in feedback.splitlines())
+
+
+def test_operator_hints_match_captured_sany_output():
+    """The hint matcher is pinned to the REAL captured SANY/TLC output of
+    the two operator mistakes (tests/fixtures/sany/) — no invented error
+    text: each captured output yields exactly one hint carrying the
+    position and the correct operator; unrelated error text yields none."""
+    from tracehound.spec import _operator_hints
+
+    fixtures = REPO_ROOT / "tests" / "fixtures" / "sany"
+    slash_out = (fixtures / "slash_disjunction.txt").read_text(encoding="utf-8")
+    btilde_out = (fixtures / "btilde_negation.txt").read_text(encoding="utf-8")
+
+    slash_hints = _operator_hints(slash_out)
+    assert len(slash_hints) == 1
+    assert "line 9, col 28" in slash_hints[0]
+    assert "'/'" in slash_hints[0] and "\\/" in slash_hints[0]
+
+    btilde_hints = _operator_hints(btilde_out)
+    assert len(btilde_hints) == 1
+    assert "line 9, col 9" in btilde_hints[0]
+    assert "'~'" in btilde_hints[0]
+
+    assert _operator_hints("Error: Parsing or semantic analysis failed.\n") == []
 
 
 def test_timeout_is_fed_back_as_unbounded_state_space():

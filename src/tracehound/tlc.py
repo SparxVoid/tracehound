@@ -14,6 +14,11 @@ Microsoft OpenJDK 17.0.21.1 (see PREFLIGHT.md and PROGRESS.md):
                  java executable.
 - ``timeout``:   TLC exceeded its wall-clock limit.
 
+Deadlock checking is disabled for every run (``-deadlock``): a Python
+object legitimately reaches terminal states, and TLC's default "Error:
+Deadlock reached" would waste spec attempts. Invariant violations are
+still reported.
+
 TLC drops runtime artifacts (``states/``, ``*_TTrace_*``) into its working
 directory; callers should run it inside a dedicated workdir and clean up
 with :func:`cleanup_tlc_artifacts` when done.
@@ -294,6 +299,15 @@ def run_tlc(
         str(jar_path),
         "tlc2.TLC",
         "-nowarning",
+        # A Python object legitimately reaches terminal states (e.g. a
+        # cancelled order where no further call changes state); TLC's
+        # default deadlock check would report "Error: Deadlock reached"
+        # and waste spec attempts. '-deadlock' disables the check —
+        # verified against tla2tools.jar 2026.12.26.220436: "When
+        # -deadlock is specified, DO NOT CHECK FOR DEADLOCK" (the same
+        # as CHECK_DEADLOCK FALSE in the config). Invariant violations
+        # are still reported.
+        "-deadlock",
         *extra_args,
     ]
     if coverage:

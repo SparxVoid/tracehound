@@ -1768,3 +1768,86 @@ server only. Not verified against a live model (TRACEHOUND_* still
 unset — André's choice).
 
 ---
+
+## Spec robustness: TLC deadlock check disabled; operator-mistake hints — fix/spec-robustness, 2026-12-30 14:22 (Europe/Oslo) — verified, 207/207 tests
+
+André (2026-12-30): two defects caused "inconclusive" runs in the spec stage.
+
+### Task 1 — disable TLC deadlock checking
+
+A Python object legitimately reaches terminal states (e.g. a cancelled
+order where no further call changes state); TLC's default deadlock check
+reported "Error: Deadlock reached" and wasted spec attempts.
+
+- Verified against tools/tla2tools.jar (2026.12.26.220436) — not from
+  memory: the tlc2/TLC.class strings document `-deadlock`: "When
+  -deadlock is specified, DO NOT CHECK FOR DEADLOCK ... the same as
+  setting CHECK_DEADLOCK to FALSE in config ... default behavior is to
+  check for deadlocks".
+- `run_tlc` now always passes `-deadlock` — the single entry point
+  covers every TLC run tracehound makes (invariant runs with coverage,
+  witness TypeOK runs, witness invariant runs). The cfg alternative
+  (CHECK_DEADLOCK FALSE) would have meant touching every cfg generation
+  site.
+- Empirically verified with real TLC: terminal-state spec with a holding
+  invariant → "Model checking completed. No error has been found."
+  (rc 0); the same spec with a violated invariant → "Error: Invariant
+  Inv is violated." + trace (rc 12). Violations are still reported; the
+  vacuity checks (coverage-based action/variable checks) are untouched —
+  no code path reads the deadlock state.
+- SYSTEM_PROMPT_TEMPLATE / feedback text assumed nothing about deadlock
+  checking (grep: zero occurrences in src/ and tests/) — nothing to
+  adjust.
+
+### Task 2 — actionable feedback for operator errors
+
+The model writes "/" where it means "\/" (disjunction), and "\~" where
+it means "~" (negation), repeating the mistake across all attempts.
+
+- Captured the REAL SANY/TLC output first, by running small broken specs
+  through tlc2.TLC — no invented error text. Fixtures:
+  tests/fixtures/sany/slash_disjunction.txt and btilde_negation.txt
+  (verbatim full output, byte-exact copies).
+  Semantic (/): "Could not find declaration or definition of symbol
+  '/'." plus "Couldn't resolve infix operator symbol `/'. " with a
+  "line X, col Y" position line above.
+  Parse (\~): 'Encountered "~" at line X, column Y and token "\\" '
+  (SANY lexes "\~" as a backslash token followed by "~"; the token is
+  printed as two backslashes — verified character by character).
+- `_operator_hints(output)` matches exactly these captured patterns and
+  returns at most one hint per mistake: line and column (when
+  available), the offending operator, the correct TLA+ operator.
+  `_feedback_text` appends them after the full error region, which is
+  kept as is. No hint for unrelated errors (the matcher keys on the
+  captured symbol/Encountered patterns); the model's TLA+ is never
+  rewritten or auto-corrected.
+- SYSTEM_PROMPT_TEMPLATE: one short rule listing the Boolean operators
+  (/\ \/ ~ => <=>) and the two recurring mistakes.
+
+### Tests (TDD; RED confirmed first)
+
+- Real TLC: `test_terminal_state_passes_with_deadlock_check_disabled`
+  (RED: the deadlock error) and
+  `test_terminal_state_with_violated_invariant_still_reports`
+  (regression guard, green before and after); fixtures
+  tests/fixtures/tlc/Terminal*.{tla,cfg}.
+- Spec stage (mock LLM + real TLC):
+  `test_slash_disjunction_gets_a_specific_hint`,
+  `test_bslash_tilde_negation_gets_a_specific_hint`,
+  `test_unrelated_error_gets_no_operator_hint`,
+  `test_operator_hints_match_captured_sany_output` (the matcher pinned
+  to the captured fixtures).
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+207 passed in 298.63s (0:04:58)
+```
+
+201 pre-existing tests unchanged and green (none assumed deadlock
+checking; feedback assertions are substring-based). eval/ untouched;
+mock LLM server only — no real model called. Not verified against a
+live model (TRACEHOUND_* still unset — André's choice).
+
+---

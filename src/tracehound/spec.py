@@ -126,6 +126,9 @@ Hard rules:
 - Set difference is the infix operator "\\" (backslash space): "s \\ t".
   "\\setminus" does not exist (parse error). Union is "\\cup", membership is
   "\\in" / "\\notin", subset is "\\subseteq".
+- Boolean operators: "/\\" (conjunction), "\\/" (disjunction), "~" (negation),
+  "=>" (implication), "<=>" (equivalence). Never write "/" for disjunction
+  and never "\\~" for negation — both are parse errors.
 - Environment events (acks, replies, timeouts, external input) need explicit
   preconditions on what caused them: an action modeling an environment event
   may fire only when its cause is present in the state (e.g. an ack only for
@@ -1809,6 +1812,76 @@ def _error_region(output: str) -> str:
     return "\n".join(lines[start:end]).strip()
 
 
+# --- operator-mistake hints (feedback only — never auto-correct) -------------
+#
+# The model repeatedly writes "/" where it means "\/" (disjunction) and
+# "\~" where it means "~" (negation) — and repeats the mistake across all
+# attempts. When the TLC/SANY output matches one of these two mistakes,
+# append a short, specific hint to the feedback: the line and column (when
+# SANY printed one), the offending operator and the correct TLA+ operator.
+# The full error region is kept as it is; no hint is added for unrelated
+# errors; the model's TLA+ is never rewritten or auto-corrected.
+#
+# The patterns are the REAL captured SANY output of tla2tools.jar
+# 2026.12.26.220436 for exactly these mistakes (fixtures:
+# tests/fixtures/sany/slash_disjunction.txt and btilde_negation.txt):
+#   semantic:  "Could not find declaration or definition of symbol '/'."
+#              and "Couldn't resolve infix operator symbol `/'. "
+#              (a 'line X, col Y' position line sits directly above)
+#   parse:     'Encountered "~" at line X, column Y and token "\\" '
+#              (SANY lexes "\~" as a backslash token followed by "~")
+
+_SLASH_SYMBOL_MARK = "Could not find declaration or definition of symbol '/'."
+_SLASH_INFIX_RE = re.compile(r"Couldn't resolve infix operator symbol `/'\.")
+_BSLASH_TILDE_RE = re.compile(
+    r'Encountered "~" at line (\d+), column (\d+) and token "\\\\"'
+)
+_LINE_COL_RE = re.compile(r"line (\d+), col (\d+)")
+
+
+def _operator_hints(output: str) -> list[str]:
+    """Short hints for the two recurring operator mistakes; [] otherwise.
+
+    One hint per mistake type. The slash hint carries the position of the
+    '/' token when SANY printed one (the 'line X, col Y' line above the
+    message); the backslash-tilde hint carries the 'Encountered' position.
+    """
+    pos: tuple[int, int] | None = None
+    slash_pos: tuple[int, int] | None = None
+    slash_seen = False
+    btilde_pos: tuple[int, int] | None = None
+    for line in output.splitlines():
+        m = _LINE_COL_RE.search(line)
+        if m:
+            pos = (int(m.group(1)), int(m.group(2)))
+        if _SLASH_SYMBOL_MARK in line or _SLASH_INFIX_RE.search(line):
+            slash_seen = True
+            if slash_pos is None:
+                slash_pos = pos
+        m2 = _BSLASH_TILDE_RE.search(line)
+        if m2:
+            btilde_pos = (int(m2.group(1)), int(m2.group(2)))
+    hints: list[str] = []
+    if slash_seen:
+        if slash_pos is not None:
+            hints.append(
+                f"hint: line {slash_pos[0]}, col {slash_pos[1]} — '/' is not "
+                "the disjunction operator; disjunction is written '\\/' "
+                "('/' is division in TLA+)."
+            )
+        else:
+            hints.append(
+                "hint — '/' is not the disjunction operator; disjunction is "
+                "written '\\/' ('/' is division in TLA+)."
+            )
+    if btilde_pos is not None:
+        hints.append(
+            f"hint: line {btilde_pos[0]}, col {btilde_pos[1]} — '\\~' is not "
+            "a TLA+ operator; negation is written '~' (no backslash)."
+        )
+    return hints
+
+
 def _feedback_text(result: TlcResult) -> str:
     """Compact TLC output for the feedback prompt.
 
@@ -1817,7 +1890,8 @@ def _feedback_text(result: TlcResult) -> str:
     follow it never push it out; an error block larger than the budget (a
     long stack trace) is kept whole anyway, the block being the point.
     Output without an error marker (a timeout's partial output) falls back
-    to the tail window.
+    to the tail window. When the output matches one of the two recurring
+    operator mistakes, a short hint is appended (see _operator_hints).
     """
     text = result.output
     region = _error_region(text)
@@ -1829,6 +1903,7 @@ def _feedback_text(result: TlcResult) -> str:
     if result.errors:
         lines.append("errors:\n" + "\n".join(result.errors[:8]))
     lines.append(text)
+    lines.extend(_operator_hints(result.output))
     return "\n".join(lines)
 
 
