@@ -290,6 +290,7 @@ def run_pipeline(
                     [_TraceStateLike(s) for s in v["trace"]],
                     inv_name,
                     inv_desc,
+                    cited_text=check.cited_text,
                     workdir=repro_dir,
                 )
                 if record.repro_result is None:

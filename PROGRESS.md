@@ -1647,3 +1647,61 @@ verified against a live model (TRACEHOUND_* still unset — André's
 choice).
 
 ---
+
+## Confirm-judge: REQUIREMENT is the cited source text, never the model description — fix/parse-and-check, 2026-12-30 08:03 (Europe/Oslo) — verified, 200/200 tests
+
+André (2026-12-30): the confirm-judge received the model-written invariant
+description as REQUIREMENT. It must receive the cited requirement text from
+the source (the verification's `cited_text`, available in pipeline.py); the
+model-written description must never be sent as the requirement. If
+`cited_text` is empty, do not confirm — report unconfirmed with that reason.
+
+### Why
+
+The model-written description is the model's own paraphrase of the invariant
+and can drift from what the source actually requires; judging check fidelity
+against a paraphrase lets a drifted requirement legitimise an overreaching
+check. The verification already quotes the exact source lines behind each
+cited invariant (`InvariantCheck.cited_text`, model.py — docstring/requirements
+text, never ordinary code lines), so the judge gets the real requirement.
+
+### Implementation
+
+- `reproduce()` gained a required keyword-only `cited_text: str` — the
+  pipeline passes `check.cited_text`; the model-written `invariant_description`
+  still drives plan construction only (unchanged).
+- Judge gate: the REQUIREMENT in the `confirm-judge` request is the cited
+  source text (`REQUIREMENT (<name>, quoted from the source): <cited_text>`);
+  the model description is never sent. Empty/whitespace-only cited text: the
+  finding is unconfirmed with "the verification cites no requirement text
+  from the source ..." and the judge is NOT called.
+- `_build_judge_user_message` / `_judge_check_fidelity` parameter renamed to
+  `cited_text`; judge system prompt, comment block and module docstring
+  updated (REQUIREMENT = quoted source text).
+- pipeline.py: `reproduce(..., cited_text=check.cited_text, ...)`.
+
+### Tests (mock LLM server only; 2 new, RED confirmed first)
+
+- `test_judge_receives_cited_requirement_not_model_description` — sentinel
+  cited text vs sentinel model description; asserts the judge request contains
+  the cited text and NOT the model description. RED first: TypeError
+  (parameter absent).
+- `test_empty_cited_text_is_never_confirmed` — empty cited text + false check
+  → unconfirmed with the reason; judge never called (1 request).
+- Fixture adaptation: the 18 existing `reproduce()` call sites in
+  test_repro_stage.py pass a `CITED_*` constant (required kwarg); assertions
+  unchanged. Pipeline/eval/demo fixtures needed no change — their grounded
+  checks cite real docstring requirement lines (non-empty cited_text).
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+200 passed in 306.25s (0:05:06)
+```
+
+test_repro_stage 30/30; pipeline-path files (pipeline_cli + eval_cmd +
+demo_e2e + html_report) 40/40. eval/ untouched; no test weakened. Not
+verified against a live model (TRACEHOUND_* still unset — André's choice).
+
+---

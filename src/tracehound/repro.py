@@ -40,14 +40,18 @@ Confirmation rule: a finding counts as **confirmed** only when the harness ran
 EVERY step, the ``check`` evaluated to **false** on the original code, AND an
 independent judge call (purpose ``confirm-judge``) explicitly approves the
 check: it follows from the cited requirement alone — demands no more than the
-requirement imposes. CONFIRMED requires that explicit approval. If the check
-evaluated to true, the judge finds the check demands more than the requirement,
-the judge call fails or times out, or its verdict is unusable, the finding is
-**unconfirmed** with the reason (an intended verdict change). If the plan
-could not be executed to completion (import failure, a step raised, the check
-could not be evaluated, the runner produced no result, or the plan never
-passed validation) the run is an **error** — a run that produced no verdict is
-never reported as 'unconfirmed' (review finding 3).
+requirement imposes. The REQUIREMENT is the text QUOTED FROM THE SOURCE (the
+verification's ``cited_text``), never the model-written invariant description —
+the description is the model's own paraphrase and may drift from what the
+source actually requires. CONFIRMED requires that explicit approval. If the
+check evaluated to true, the judge finds the check demands more than the
+requirement, the judge call fails or times out, its verdict is unusable, or
+the source cites no requirement text at all, the finding is **unconfirmed**
+with the reason (an intended verdict change). If the plan could not be
+executed to completion (import failure, a step raised, the check could not be
+evaluated, the runner produced no result, or the plan never passed validation)
+the run is an **error** — a run that produced no verdict is never reported as
+'unconfirmed' (review finding 3).
 
 What this still cannot prove (documented limitation):
 
@@ -1102,6 +1106,12 @@ def _classify_result(
 # timeout or an unusable verdict all leave the finding unconfirmed with the
 # reason. A confirmation that could not be independently judged is not a
 # confirmation.
+#
+# The REQUIREMENT the judge receives is the text QUOTED FROM THE SOURCE (the
+# verification's cited_text) — never the model-written invariant description,
+# which is the model's own paraphrase. When the source cites no requirement
+# text there is nothing to judge the check against: the finding is never
+# confirmed (without a judge call).
 
 _JUDGE_SYSTEM_PROMPT = """\
 You are an independent verifier for a bug-finding tool. The tool reproduces a
@@ -1114,11 +1124,12 @@ violated. If the CHECK demands MORE than the requirement — it adds a condition
 the requirement does not impose — then a false CHECK does not prove the
 requirement was violated, and the finding must NOT be confirmed on that check.
 
-You are given the REQUIREMENT (a natural-language invariant) and the CHECK
-expression (Python) the tool evaluated. Decide whether the CHECK follows from
-the REQUIREMENT alone: does it demand no more than the requirement imposes?
-Judge ONLY the check's faithfulness to the requirement — do not try to decide
-whether the requirement is actually violated in this trace.
+You are given the REQUIREMENT (the requirement text quoted from the source —
+what the code must actually satisfy) and the CHECK expression (Python) the
+tool evaluated. Decide whether the CHECK follows from the REQUIREMENT alone:
+does it demand no more than the requirement imposes? Judge ONLY the check's
+faithfulness to the requirement — do not try to decide whether the requirement
+is actually violated in this trace.
 
 Reply with ONLY this JSON object:
   {"follows": true,  "reason": "<short explanation>"}
@@ -1131,10 +1142,10 @@ prove a violation).
 
 
 def _build_judge_user_message(
-    invariant_name: str, invariant_description: str, check: str
+    invariant_name: str, cited_text: str, check: str
 ) -> str:
     return (
-        f"REQUIREMENT ({invariant_name}): {invariant_description}\n\n"
+        f"REQUIREMENT ({invariant_name}, quoted from the source): {cited_text}\n\n"
         f"CHECK: {check}\n\n"
         "Does the CHECK demand more than the REQUIREMENT? Reply with ONLY the "
         'JSON object {"follows": true|false, "reason": "..."}.'
@@ -1144,11 +1155,13 @@ def _build_judge_user_message(
 def _judge_check_fidelity(
     client: LLMClient,
     invariant_name: str,
-    invariant_description: str,
+    cited_text: str,
     check: str,
 ) -> tuple[bool, str | None]:
     """Independent LLM call: does the CHECK follow from the cited REQUIREMENT
-    alone — i.e. demand no more than the requirement imposes?
+    alone — i.e. demand no more than the requirement imposes? The REQUIREMENT
+    is the text QUOTED FROM THE SOURCE (``cited_text``) — never the
+    model-written invariant description.
 
     Returns ``(follows, reason)``. A finding is confirmed ONLY on the judge's
     explicit ``follows: true`` approval. Every other outcome — the judge
@@ -1166,7 +1179,7 @@ def _judge_check_fidelity(
         {
             "role": "user",
             "content": _build_judge_user_message(
-                invariant_name, invariant_description, check
+                invariant_name, cited_text, check
             ),
         },
     ]
@@ -1207,12 +1220,21 @@ def reproduce(
     invariant_name: str,
     invariant_description: str,
     *,
+    cited_text: str,
     workdir: str | Path,
     max_attempts: int = MAX_REPRO_ATTEMPTS,
     timeout: float = DEFAULT_REPRO_TIMEOUT_S,
 ) -> ReproResult:
     """Full repro stage: build the plan, run it against the original code,
-    and apply the confirmation rule."""
+    and apply the confirmation rule.
+
+    ``invariant_description`` is the model-written description — it drives
+    plan construction only. ``cited_text`` is the requirement text QUOTED
+    FROM THE SOURCE (the verification's cited_text): it is the REQUIREMENT
+    the confirm-judge judges the check against, and when nothing is cited
+    from the source the finding is never confirmed (there is nothing to
+    judge the check against).
+    """
     start = time.monotonic()
     if not pytest_available():
         return ReproResult(
@@ -1252,21 +1274,34 @@ def reproduce(
     status, confirmed, problems = _classify_result(result, exit_code, output)
     # A confirmed finding rests on a false check; before reporting it, an
     # independent LLM call judges whether the check follows from the cited
-    # requirement alone. CONFIRMED requires the judge's EXPLICIT approval:
-    # if the check demands more than the requirement, or the judge call
-    # fails, times out, or returns no usable verdict, the finding is
-    # unconfirmed with the reason (this verdict change is intended).
+    # requirement alone. The REQUIREMENT is the text QUOTED FROM THE SOURCE
+    # (cited_text) — never the model-written description. CONFIRMED requires
+    # the judge's EXPLICIT approval: if the check demands more than the
+    # requirement, or the judge call fails, times out, or returns no usable
+    # verdict, the finding is unconfirmed with the reason (this verdict
+    # change is intended). With nothing cited from the source there is
+    # nothing to judge the check against: never confirmed, no judge call.
     if status == "confirmed":
-        follows, reason = _judge_check_fidelity(
-            client,
-            invariant_name,
-            invariant_description,
-            str(plan.get("check") or ""),
-        )
-        if not follows:
+        cited = cited_text.strip()
+        if not cited:
             status = "unconfirmed"
             confirmed = False
-            problems = [reason]
+            problems = [
+                "the verification cites no requirement text from the source, "
+                "so the check cannot be judged against the requirement — "
+                "CONFIRMED requires the judge's explicit approval"
+            ]
+        else:
+            follows, reason = _judge_check_fidelity(
+                client,
+                invariant_name,
+                cited,
+                str(plan.get("check") or ""),
+            )
+            if not follows:
+                status = "unconfirmed"
+                confirmed = False
+                problems = [reason]
     result = result or {}
     return ReproResult(
         plan=plan,

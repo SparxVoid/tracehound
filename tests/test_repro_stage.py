@@ -63,6 +63,14 @@ TRACE = [
 INVARIANT_NAME = "success_bound"
 INVARIANT_DESC = "at most MAX_RETRIES sends succeed"
 
+# The requirement text QUOTED FROM THE SOURCE — what the verification cites
+# (InvariantCheck.cited_text) and what the confirm-judge must judge the check
+# against; never the model-written description (INVARIANT_DESC et al.).
+CITED_FUNC = "REQUIREMENT: at most MAX_RETRIES sends succeed"
+CITED_CLASS = "REQUIREMENT: successes never exceed the limit"
+CITED_INBOX = "REQUIREMENT: delivered never contains duplicates"
+CITED_ENV = "REQUIREMENT: no secrets leak into the reproduction child"
+
 # A valid plan: four send() steps (matching the trace's four actions), the
 # invariant check "not all four sends succeeded". Buggy code succeeds four
 # times -> check false -> confirmed; fixed code fails the fourth -> true.
@@ -224,6 +232,7 @@ def test_confirmed_on_buggy_code(tmp_path):
     with MockLLMServer(responses=[_reply(GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir=tmp_path / "work",
         )
     assert result.status == "confirmed"
@@ -240,6 +249,7 @@ def test_unconfirmed_on_fixed_code(tmp_path):
     with MockLLMServer(responses=[_reply(GOOD_PLAN)]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -254,6 +264,7 @@ def test_confirmed_on_buggy_class_setup(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "confirmed"
@@ -283,6 +294,7 @@ def test_overreaching_check_is_judged_unconfirmed(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -306,6 +318,7 @@ def test_faithful_check_stays_confirmed_when_judged(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "confirmed"
@@ -327,6 +340,7 @@ def test_judge_failure_downgrades_confirmed_to_unconfirmed(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -348,6 +362,7 @@ def test_judge_timeout_downgrades_confirmed_to_unconfirmed(tmp_path):
         result = reproduce(
             client, source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -365,6 +380,7 @@ def test_judge_unparseable_answer_downgrades_confirmed_to_unconfirmed(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -384,6 +400,7 @@ def test_judge_without_explicit_approval_downgrades_confirmed(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -392,12 +409,58 @@ def test_judge_without_explicit_approval_downgrades_confirmed(tmp_path):
     assert len(srv.requests) == 2  # plan + judge
 
 
+def test_judge_receives_cited_requirement_not_model_description(tmp_path):
+    """The confirm-judge must judge the check against the requirement text
+    QUOTED FROM THE SOURCE (the verification's cited_text) — never the
+    model-written invariant description, which is the model's own paraphrase
+    and may drift from what the source actually requires. The judge request
+    must contain the cited text and not the model description."""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    judge_yes = json.dumps({"follows": True, "reason": "the check captures the requirement"})
+    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN), judge_yes]) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound",
+            "MODEL-DESCRIPTION-SENTINEL successes never exceed the limit",
+            cited_text="CITED-REQUIREMENT-SENTINEL the counter value stays <= limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "confirmed"
+    # the judge is the second LLM request (the plan comes first)
+    assert len(srv.requests) == 2
+    judge_text = " ".join(
+        m.get("content", "") for m in srv.requests[1]["body"]["messages"]
+    )
+    assert "CITED-REQUIREMENT-SENTINEL" in judge_text
+    assert "MODEL-DESCRIPTION-SENTINEL" not in judge_text
+
+
+def test_empty_cited_text_is_never_confirmed(tmp_path):
+    """When the verification cites no requirement text from the source there
+    is nothing to judge the check against: the finding is never confirmed —
+    unconfirmed with that reason, and the judge is not called."""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN)]) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            cited_text="",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert result.confirmed is False
+    assert result.check_value is False  # the check itself ran and was false
+    assert any("cites no requirement text" in p for p in result.problems)
+    assert len(srv.requests) == 1  # plan only — the judge was never called
+
+
 def test_unconfirmed_on_fixed_class(tmp_path):
     source = _write_source(tmp_path, CLASS_FIXED_SOURCE, name="counter.py")
     with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN)]) as srv:
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -425,6 +488,7 @@ def test_execution_error_is_error_not_unconfirmed(tmp_path):
     with MockLLMServer(responses=[_reply(bad_plan)]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir=tmp_path / "work",
         )
     assert result.status == "error"
@@ -447,6 +511,7 @@ def test_wrong_step_count_is_fed_back(tmp_path):
     with MockLLMServer(responses=[_reply(too_few), _reply(GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir=tmp_path / "work",
         )
     assert result.status == "confirmed"
@@ -496,6 +561,7 @@ def test_regression_shape_a_correct_code_not_confirmed(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
+            cited_text=CITED_CLASS,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -527,6 +593,7 @@ def test_regression_shape_b_tampering_not_expressible(tmp_path):
         result = reproduce(
             _client(srv.base_url), source, INBOX_TRACE,
             "delivered_has_no_duplicates", "delivered never contains duplicates",
+            cited_text=CITED_INBOX,
             workdir=tmp_path / "work",
         )
     assert result.status == "unconfirmed"
@@ -609,6 +676,7 @@ def test_arbitrary_code_plan_is_never_confirmed(tmp_path):
     with MockLLMServer(responses=[_reply(bad)] * 3) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir=tmp_path / "work",
         )
     assert result.status == "error"
@@ -648,6 +716,7 @@ def test_relative_workdir_confirmed(tmp_path, monkeypatch):
     with MockLLMServer(responses=[_reply(GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir="relwork",  # relative on purpose
         )
     assert result.status == "confirmed"
@@ -690,6 +759,7 @@ def test_child_env_drops_secrets_end_to_end(tmp_path, monkeypatch):
         result = reproduce(
             _client(srv.base_url), source, ENV_PROBE_TRACE,
             "no_env_leak", "no secrets leak into the reproduction child",
+            cited_text=CITED_ENV,
             workdir=tmp_path / "work",
         )
     # keys empty -> len(keys) == 0 is True -> unconfirmed. A leak would make
@@ -764,6 +834,7 @@ def test_repro_errors_when_pytest_missing(tmp_path, monkeypatch):
     with MockLLMServer(responses=[_reply(GOOD_PLAN)]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
+            cited_text=CITED_FUNC,
             workdir=tmp_path / "work",
         )
     assert result.status == "error"
