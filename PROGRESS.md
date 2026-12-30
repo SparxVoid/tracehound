@@ -1702,6 +1702,69 @@ $ .venv/Scripts/python.exe -m pytest
 
 test_repro_stage 30/30; pipeline-path files (pipeline_cli + eval_cmd +
 demo_e2e + html_report) 40/40. eval/ untouched; no test weakened. Not
-verified against a live model (TRACEHOUND_* still unset — André's choice).
+verified against a live model (TRACEHOUND_* still unset — André's
+choice).
+
+---
+
+## Confirm-judge: execution context (executed steps + module constants) — fix/judge-context, 2026-12-30 11:04 (Europe/Oslo) — verified, 201/201 tests
+
+André (2026-12-30): the confirm-judge rejects valid findings. Live:
+requirement "Each message is transmitted at most MAX_TRANSMISSIONS
+times", check "len(obj.wire) <= 3", executed steps send(1) + three
+timeout(1) — from the requirement + check alone the judge cannot see
+that only one message is involved or that MAX_TRANSMISSIONS is 3. The
+judge now also receives the executed steps and the module-level
+constants from the source; its question becomes: does a false check
+after exactly these steps prove that the cited requirement was
+violated? It must still reject a check that can be false while the
+requirement holds (e.g. "obj.tries[1] == len(obj.wire)" after send(1)).
+The model-written description is still never sent; verdicts stay
+fail-closed.
+
+### Implementation (src/tracehound/repro.py)
+
+- `_module_constants(source_path)`: plain public UPPER_CASE module-level
+  assignments rendered as 'NAME = value' lines (AST source segments;
+  private names / mutable state / tuple targets excluded; unreadable
+  source -> '(none found)').
+- `_executed_steps_text(plan, result)`: the setup line + the harness
+  step log — exactly which calls, with which arguments and results,
+  ran in order.
+- Judge request: REQUIREMENT (cited text) + MODULE CONSTANTS + EXECUTED
+  STEPS + CHECK ("evaluated to FALSE after exactly these steps"). The
+  system prompt's question is now "does the false check after exactly
+  these steps prove the cited requirement was violated?"; the rejection
+  criterion is kept (a check that can be false while the requirement
+  holds proves nothing). Fail-closed unchanged: only an explicit
+  approval confirms; failure/timeout/unparseable/missing verdict ->
+  unconfirmed with the reason.
+- Module docstring, comment block and the gate comment updated.
+
+### Tests (mock LLM server only; 1 new, RED confirmed first)
+
+- `test_judge_receives_executed_steps_and_module_constants` — the live
+  shape: JUDGE_CONTEXT_SOURCE (MAX_TRANSMISSIONS = 3; send/timeout
+  append to a public wire), trace send(1) + three timeout(1), check
+  "len(obj.wire) <= 3" (false — the wire grows to 4 entries). Asserts
+  the judge request contains the cited text, the check, "send(1)",
+  three "timeout(1)" and "MAX_TRANSMISSIONS = 3" — and not the
+  model-written description sentinel; the approved finding stays
+  confirmed. RED first: the judge request lacked the steps/constants.
+- Existing tests unchanged and passing: the mock responses are
+  body-independent, and the overreach-rejection test (an extra conjunct
+  rejected via a scripted judge verdict) still passes — the rejection
+  criterion lives in the prompt.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+201 passed in 292.48s (0:04:52)
+```
+
+test_repro_stage 31/31. eval/ untouched; no test weakened; mock LLM
+server only. Not verified against a live model (TRACEHOUND_* still
+unset — André's choice).
 
 ---

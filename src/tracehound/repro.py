@@ -39,18 +39,21 @@ The child writes ``repro_result.json``; the harness reads it for the verdict.
 Confirmation rule: a finding counts as **confirmed** only when the harness ran
 EVERY step, the ``check`` evaluated to **false** on the original code, AND an
 independent judge call (purpose ``confirm-judge``) explicitly approves the
-check: it follows from the cited requirement alone — demands no more than the
-requirement imposes. The REQUIREMENT is the text QUOTED FROM THE SOURCE (the
-verification's ``cited_text``), never the model-written invariant description —
-the description is the model's own paraphrase and may drift from what the
-source actually requires. CONFIRMED requires that explicit approval. If the
-check evaluated to true, the judge finds the check demands more than the
-requirement, the judge call fails or times out, its verdict is unusable, or
-the source cites no requirement text at all, the finding is **unconfirmed**
-with the reason (an intended verdict change). If the plan could not be
-executed to completion (import failure, a step raised, the check could not be
-evaluated, the runner produced no result, or the plan never passed validation)
-the run is an **error** — a run that produced no verdict is never reported as
+check: does the false check after exactly the executed steps prove that the
+cited requirement was violated? The judge receives the cited requirement text
+(the verification's ``cited_text``, QUOTED FROM THE SOURCE — never the
+model-written description, the model's own paraphrase, which may drift from
+what the source requires), the module-level constants from the source, and
+the executed steps — so it can see which messages and values the execution
+actually involved (that only one message is sent, that MAX_TRANSMISSIONS is
+3). CONFIRMED requires that explicit approval. If the check evaluated to
+true, the judge finds the check could be false while the requirement holds,
+the judge call fails or times out, its verdict is unusable, or the source
+cites no requirement text at all, the finding is **unconfirmed** with the
+reason (an intended verdict change). If the plan could not be executed to
+completion (import failure, a step raised, the check could not be evaluated,
+the runner produced no result, or the plan never passed validation) the run
+is an **error** — a run that produced no verdict is never reported as
 'unconfirmed' (review finding 3).
 
 What this still cannot prove (documented limitation):
@@ -58,15 +61,17 @@ What this still cannot prove (documented limitation):
 - A WRONG CHECK EXPRESSION (now judged, not eliminated). The harness verifies
   the check's *form* (allowlisted operations, references real state) and
   evaluates it honestly. Before a false check is reported CONFIRMED an
-  independent LLM call judges whether the check follows from the cited
-  requirement alone — demands no more than the requirement imposes. A check
-  that overreaches (an extra conjunct that could be false while the requirement
-  still holds, e.g. ``len(obj.effects) > 100`` on correct code) is reported
-  unconfirmed with the judge's reason instead of confirmed. CONFIRMED
-  therefore requires the judge's EXPLICIT approval: a judge that cannot run
-  (endpoint failure), times out, or returns no usable verdict also leaves the
-  finding unconfirmed, with the reason. The judge is itself an LLM, so this
-  REDUCES the residual trust surface rather than eliminating it.
+  independent LLM call judges whether the false check after exactly the
+  executed steps proves the cited requirement was violated — given the cited
+  text, the module constants and the executed steps. A check that overreaches
+  (an extra conjunct that could be false while the requirement still holds,
+  e.g. ``obj.tries[1] == len(obj.wire)`` after ``send(1)``, or
+  ``len(obj.effects) > 100`` on correct code) is reported unconfirmed with
+  the judge's reason instead of confirmed. CONFIRMED therefore requires the
+  judge's EXPLICIT approval: a judge that cannot run (endpoint failure),
+  times out, or returns no usable verdict also leaves the finding
+  unconfirmed, with the reason. The judge is itself an LLM, so this REDUCES
+  the residual trust surface rather than eliminating it.
 - Action-order enforcement is by name where the TLA+ action labels correspond
   to public method names. TLC sometimes labels a state with the enclosing
   action (``Next``) or with a spec-local name that has no method counterpart
@@ -1096,11 +1101,12 @@ def _classify_result(
 #
 # A confirmed finding rests on a false CHECK, which is only sound when the
 # check faithfully captures the cited requirement. The check is LLM-authored,
-# so before a CONFIRMED is reported an INDEPENDENT LLM call judges whether the
-# check follows from the requirement alone (demands no more than it). This is
-# the gate that closes the "wrong check expression" trust surface (module
-# docstring): a check with an extra conjunct — false while the requirement
-# still holds — is no longer confirmed on its own falsity.
+# so before a CONFIRMED is reported an INDEPENDENT LLM call judges whether
+# the false check after exactly the executed steps proves the cited
+# requirement was violated. This is the gate that closes the "wrong check
+# expression" trust surface (module docstring): a check with an extra conjunct
+# — false while the requirement still holds — is no longer confirmed on its
+# own falsity.
 #
 # CONFIRMED requires the judge's EXPLICIT approval: rejection, failure,
 # timeout or an unusable verdict all leave the finding unconfirmed with the
@@ -1112,42 +1118,125 @@ def _classify_result(
 # which is the model's own paraphrase. When the source cites no requirement
 # text there is nothing to judge the check against: the finding is never
 # confirmed (without a judge call).
+#
+# The judge's question is execution-aware: does the false check AFTER EXACTLY
+# THE EXECUTED STEPS prove the cited requirement was violated? Alongside the
+# cited text and the check it therefore receives the module-level constants
+# (the values behind names like MAX_TRANSMISSIONS) and the steps the harness
+# ran — without them a valid finding is rejected for lack of context (the
+# judge cannot see, e.g., that only one message is involved).
 
 _JUDGE_SYSTEM_PROMPT = """\
 You are an independent verifier for a bug-finding tool. The tool reproduces a
 violated invariant by running a plan against the original code and evaluating
 one CHECK expression; it reports a finding CONFIRMED when the CHECK is false.
 
-A confirmation is sound only when the CHECK is a faithful formalisation of the
-cited REQUIREMENT: a false CHECK must genuinely mean the requirement was
-violated. If the CHECK demands MORE than the requirement — it adds a condition
-the requirement does not impose — then a false CHECK does not prove the
-requirement was violated, and the finding must NOT be confirmed on that check.
+A confirmation is sound only when the false CHECK genuinely proves the cited
+REQUIREMENT was violated. You are given:
 
-You are given the REQUIREMENT (the requirement text quoted from the source —
-what the code must actually satisfy) and the CHECK expression (Python) the
-tool evaluated. Decide whether the CHECK follows from the REQUIREMENT alone:
-does it demand no more than the requirement imposes? Judge ONLY the check's
-faithfulness to the requirement — do not try to decide whether the requirement
-is actually violated in this trace.
+- the REQUIREMENT — the requirement text quoted from the source (what the
+  code must actually satisfy), never a paraphrase;
+- MODULE CONSTANTS from the source — named bounds and their values (e.g.
+  MAX_TRANSMISSIONS = 3), so a literal in the check can be resolved against
+  the requirement;
+- EXECUTED STEPS — exactly what the harness ran, in order, with their results;
+- the CHECK expression (Python) that evaluated to FALSE after those steps.
+
+Decide: does the false check after exactly these steps prove that the cited
+requirement was violated? The check must capture the requirement in this
+execution context. A check that could still be false while the requirement
+holds does NOT prove the violation — e.g. it demands more than the requirement
+imposes, or one of its conjuncts is unrelated to the requirement — and the
+finding must NOT be confirmed on that check.
+
+Judge ONLY this. Do not re-execute anything and do not demand more evidence
+than the context you were given.
 
 Reply with ONLY this JSON object:
   {"follows": true,  "reason": "<short explanation>"}
-when the CHECK demands no more than the REQUIREMENT (a false CHECK would
-indicate a violated requirement), or
+when the false check after exactly these steps proves the requirement was
+violated, or
   {"follows": false, "reason": "<short explanation>"}
-when the CHECK demands more than the REQUIREMENT (a false CHECK would not
-prove a violation).
+when it does not (the check demands more than the requirement, or could be
+false while the requirement holds).
 """
 
 
+def _module_constants(source_path) -> list[str]:
+    """Module-level constant assignments, rendered as 'NAME = value' lines.
+
+    Plain public UPPER_CASE module-level assignments (e.g.
+    ``MAX_TRANSMISSIONS = 3``) — the named bounds a check's literals must be
+    resolved against. Private names, mutable state, tuple unpacking and
+    non-Name targets are excluded. An unreadable/unparseable source yields
+    [] — the judge then sees '(none found)' and must still explicitly
+    approve for a confirmation.
+    """
+    path = Path(source_path)
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, ValueError):
+        return []
+    out: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is None:
+                continue
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        name = targets[0].id
+        if not name.isidentifier() or name.startswith("_") or not name.isupper():
+            continue
+        segment = ast.get_source_segment(source, value)
+        if segment is None:
+            try:
+                segment = ast.unparse(value)
+            except Exception:  # a pathological expression must not break the run
+                continue
+        out.append(f"{name} = {' '.join(segment.split())}")
+    return out
+
+
+def _executed_steps_text(plan: dict, result: dict) -> str:
+    """The steps exactly as the harness ran them (setup line + step log).
+
+    The judge must see which calls, with which arguments, in which order and
+    with what results — without this it cannot tell, e.g., that only one
+    message is involved in the execution.
+    """
+    lines: list[str] = []
+    setup = plan.get("setup") if isinstance(plan, dict) else None
+    if setup:
+        lines.append(f"setup: {setup.get('class')}({_format_args(setup.get('args'))})")
+    lines.extend(str(s) for s in (result.get("step_log") or []))
+    if not lines:
+        return "(no steps executed)"
+    return "\n".join(lines)
+
+
 def _build_judge_user_message(
-    invariant_name: str, cited_text: str, check: str
+    invariant_name: str,
+    cited_text: str,
+    check: str,
+    executed_steps: str,
+    module_constants: list[str],
 ) -> str:
+    constants_text = "\n".join(module_constants) if module_constants else "(none found)"
     return (
         f"REQUIREMENT ({invariant_name}, quoted from the source): {cited_text}\n\n"
-        f"CHECK: {check}\n\n"
-        "Does the CHECK demand more than the REQUIREMENT? Reply with ONLY the "
+        f"MODULE CONSTANTS (from the source):\n{constants_text}\n\n"
+        f"EXECUTED STEPS (in order, against the original code):\n{executed_steps}\n\n"
+        f"CHECK: {check}\n"
+        "The check evaluated to FALSE after exactly these steps.\n\n"
+        "Does the false check after exactly these steps prove that the cited "
+        "REQUIREMENT was violated? A check that could be false while the "
+        "requirement still holds does NOT prove it. Reply with ONLY the "
         'JSON object {"follows": true|false, "reason": "..."}.'
     )
 
@@ -1157,11 +1246,16 @@ def _judge_check_fidelity(
     invariant_name: str,
     cited_text: str,
     check: str,
+    executed_steps: str,
+    module_constants: list[str],
 ) -> tuple[bool, str | None]:
-    """Independent LLM call: does the CHECK follow from the cited REQUIREMENT
-    alone — i.e. demand no more than the requirement imposes? The REQUIREMENT
+    """Independent LLM call: does the CHECK being false after exactly the
+    executed steps prove the cited REQUIREMENT was violated? The REQUIREMENT
     is the text QUOTED FROM THE SOURCE (``cited_text``) — never the
-    model-written invariant description.
+    model-written invariant description. Alongside it the judge receives the
+    module constants (the values behind names like MAX_TRANSMISSIONS) and the
+    steps the harness ran, so a valid finding is not rejected for lack of
+    execution context.
 
     Returns ``(follows, reason)``. A finding is confirmed ONLY on the judge's
     explicit ``follows: true`` approval. Every other outcome — the judge
@@ -1179,7 +1273,7 @@ def _judge_check_fidelity(
         {
             "role": "user",
             "content": _build_judge_user_message(
-                invariant_name, cited_text, check
+                invariant_name, cited_text, check, executed_steps, module_constants
             ),
         },
     ]
@@ -1273,10 +1367,12 @@ def reproduce(
     )
     status, confirmed, problems = _classify_result(result, exit_code, output)
     # A confirmed finding rests on a false check; before reporting it, an
-    # independent LLM call judges whether the check follows from the cited
-    # requirement alone. The REQUIREMENT is the text QUOTED FROM THE SOURCE
-    # (cited_text) — never the model-written description. CONFIRMED requires
-    # the judge's EXPLICIT approval: if the check demands more than the
+    # independent LLM call judges whether the false check AFTER EXACTLY THE
+    # EXECUTED STEPS proves the cited requirement was violated. The
+    # REQUIREMENT is the text QUOTED FROM THE SOURCE (cited_text) — never the
+    # model-written description; the judge also receives the module constants
+    # and the executed steps as execution context. CONFIRMED requires the
+    # judge's EXPLICIT approval: if the check demands more than the
     # requirement, or the judge call fails, times out, or returns no usable
     # verdict, the finding is unconfirmed with the reason (this verdict
     # change is intended). With nothing cited from the source there is
@@ -1297,6 +1393,8 @@ def reproduce(
                 invariant_name,
                 cited,
                 str(plan.get("check") or ""),
+                _executed_steps_text(plan, result or {}),
+                _module_constants(source_path),
             )
             if not follows:
                 status = "unconfirmed"

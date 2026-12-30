@@ -135,6 +135,55 @@ JUDGE_APPROVE = json.dumps(
     {"follows": True, "reason": "the check captures exactly the requirement"}
 )
 
+# --- judge-context fixture: the live rejection shape --------------------------
+# Requirement "Each message is transmitted at most MAX_TRANSMISSIONS times",
+# check "len(obj.wire) <= 3" over send(1) + three timeout(1): from the
+# requirement + check alone the judge cannot see that only one message is
+# involved or that MAX_TRANSMISSIONS is 3. The judge must also receive the
+# executed steps and the module constants — then the false check after
+# exactly these steps proves the violation (wire grows past the bound while
+# only message 1 is driven).
+JUDGE_CONTEXT_SOURCE = '''\
+"""Transmission module.
+
+REQUIREMENT: Each message is transmitted at most MAX_TRANSMISSIONS times.
+"""
+MAX_TRANSMISSIONS = 3
+wire = []
+
+
+def send(message):
+    wire.append(("send", message))
+    return True
+
+
+def timeout(message):
+    wire.append(("timeout", message))
+    return False
+'''
+
+JUDGE_CONTEXT_TRACE = [
+    TraceState(1, "Initial predicate", {"wire": "[]"}),
+    TraceState(2, "Send(1) line 9, col 5 of module Model", {"wire": "[('send', 1)]"}),
+    TraceState(3, "Timeout(1) line 14, col 5 of module Model",
+               {"wire": "[('send', 1), ('timeout', 1)]"}),
+    TraceState(4, "Timeout(1) line 14, col 5 of module Model", {"wire": "..."}),
+    TraceState(5, "Timeout(1) line 14, col 5 of module Model", {"wire": "..."}),
+]
+
+# The check uses the literal 3 (a check may not reference module names —
+# validate_check binds only obj and step results); the judge resolves the
+# literal against the MAX_TRANSMISSIONS constant it is given.
+JUDGE_CONTEXT_PLAN = {
+    "steps": [
+        {"method": "send", "args": [1], "result": "s1"},
+        {"method": "timeout", "args": [1], "result": "t1"},
+        {"method": "timeout", "args": [1], "result": "t2"},
+        {"method": "timeout", "args": [1], "result": "t3"},
+    ],
+    "check": "len(obj.wire) <= 3",
+}
+
 # --- correct Inbox (review shape B) ------------------------------------------
 INBOX_SOURCE = """\
 class Inbox:
@@ -452,6 +501,43 @@ def test_empty_cited_text_is_never_confirmed(tmp_path):
     assert result.check_value is False  # the check itself ran and was false
     assert any("cites no requirement text" in p for p in result.problems)
     assert len(srv.requests) == 1  # plan only — the judge was never called
+
+
+def test_judge_receives_executed_steps_and_module_constants(tmp_path):
+    """A valid finding must not be rejected for lack of execution context:
+    with requirement "Each message is transmitted at most MAX_TRANSMISSIONS
+    times" and check "len(obj.wire) <= 3" over send(1) + three timeout(1),
+    the judge cannot see from the requirement + check alone that only one
+    message is involved or that MAX_TRANSMISSIONS is 3. The judge request
+    must carry the cited text, the check, the EXECUTED STEPS and the MODULE
+    CONSTANTS — and never the model-written description."""
+    source = _write_source(tmp_path, JUDGE_CONTEXT_SOURCE, name="transmission.py")
+    model_desc = "MODEL-DESCRIPTION-SENTINEL: transmissions stay bounded"
+    judge_yes = json.dumps({"follows": True, "reason": "the steps bound message 1"})
+    with MockLLMServer(responses=[_reply(JUDGE_CONTEXT_PLAN), judge_yes]) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, JUDGE_CONTEXT_TRACE,
+            "transmission_bound", model_desc,
+            cited_text="REQUIREMENT: Each message is transmitted at most "
+                       "MAX_TRANSMISSIONS times.",
+            workdir=tmp_path / "work",
+        )
+    # The judge approves with the context it was given: the finding stands.
+    assert result.status == "confirmed"
+    assert len(srv.requests) == 2
+    judge_text = " ".join(
+        m.get("content", "") for m in srv.requests[1]["body"]["messages"]
+    )
+    # the cited requirement text and the check ...
+    assert "Each message is transmitted at most MAX_TRANSMISSIONS times" in judge_text
+    assert "len(obj.wire) <= 3" in judge_text
+    # ... the executed steps: send(1) and three timeout(1) ...
+    assert "send(1)" in judge_text
+    assert judge_text.count("timeout(1)") == 3
+    # ... the module constant with its value ...
+    assert "MAX_TRANSMISSIONS = 3" in judge_text
+    # ... and never the model-written description.
+    assert "MODEL-DESCRIPTION-SENTINEL" not in judge_text
 
 
 def test_unconfirmed_on_fixed_class(tmp_path):
