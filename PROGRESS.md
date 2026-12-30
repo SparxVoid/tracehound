@@ -1929,3 +1929,80 @@ the junction-list over-escape is its dominant real cause. Not verified
 against a live model (TRACEHOUND_* still unset — André's choice).
 
 ---
+
+## Direct mode (--mode direct) — feat/direct-mode, 2026-12-30 15:34 (Europe/Oslo) — verified, 222/222 tests
+
+André (2026-12-30): an alternative path that skips TLA+ — the model
+proposes a call sequence and a check directly, the harness executes it
+against the real module, and only demonstrated violations are reported.
+`--mode direct` on `run` and `eval`; the default "tla" behaves exactly as
+before.
+
+### What was added / reused
+
+- New `src/tracehound/direct.py` — the direct stage. Per accepted
+  (grounded) invariant, at most 3 attempts: planner prompt (module
+  source + the cited requirement text, the existing setup/steps/check
+  JSON format) -> `validate_plan(..., check_trace_order=False)` (the
+  trace-order rule does not apply without a trace; every other rule and
+  the check allowlist stay) -> the existing runner (`run_repro_plan`) ->
+  `_classify_result`. An invalid plan, a failed step or a check that
+  evaluates TRUE sends the concrete result back: the validation problems,
+  or the executed step log + the public attributes after the last step
+  (new: `execute_plan` snapshots public attributes — harness-generated,
+  repr-limited; private names and callables excluded). A false check goes
+  to the unchanged, fail-closed confirm-judge; its verdict is final
+  (rejection/failure -> not_demonstrated, never retried). CONFIRMED only
+  when execution and judge agree; otherwise not_demonstrated — never
+  "no violation", never proof of correctness. The planner prompt states
+  the violation-must-show rule: the executed steps themselves must
+  demonstrate it; a state that only makes a later violation possible is
+  not enough.
+- `pipeline.py`: `mode` parameter (validated); `RunRecord.mode` in
+  pipeline.json; the spec stage is recorded skipped in direct mode;
+  direct stage-3 path (grounded invariants -> reproduce_direct;
+  ungrounded -> observation, never a demonstrated violation; zero
+  invariants -> inconclusive, never "none"); "not_demonstrated" added to
+  _SUMMARY_ORDER. The tla path is untouched (its stage-3 block moved into
+  `else:` unchanged).
+- `cli.py`: `--mode {tla,direct}` on run and eval (default tla).
+- `evalcmd.py`: mode recorded in eval_meta.json and the summaries;
+  `_find_resumable` matches mode (a meta without mode counts as "tla" —
+  backwards compatible), so --resume never mixes modes; `_classify`:
+  not_demonstrated on buggy = miss, on correct = **no finding** (its own
+  class, styled like inconclusive — deliberately never the green
+  "correct" styling; the legend states it is NOT a proof of correctness).
+- `report.py` / `html_report.py`: the mode is stated (header); attempts
+  per invariant and the executed steps for confirmed findings (the
+  findings section was already kind-generic); NOT DEMONSTRATED verdict
+  label/section/CSS/footer; mode-aware observation text (direct mode has
+  no TLC) and footer.
+- `repro.py`: `validate_plan(..., check_trace_order=True)` keyword
+  (default unchanged); `execute_plan` result gains `public_attributes`
+  (additive — the tla path ignores it).
+
+### Tests (TDD; RED confirmed first: 11 failed)
+
+`tests/test_direct_mode.py` — 11 tests, mock LLM server only: confirmed
+on first attempt; wrong first sequence corrected after feedback (step
+log + public attributes sent back); all attempts fail -> not
+demonstrated; judge rejection not retried (1 judge call, 1 planner call);
+judge failure fail-closed; default mode unchanged (mode "tla", spec
+stage ran); eval records the mode + resume does not mix modes; not
+demonstrated on a correct module = no finding (e2e classification);
+unit tests for the _classify mapping, the validate_plan flag and the
+execute_plan attribute snapshot.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+222 passed in 328.95s (0:05:28)
+```
+
+211 pre-existing tests unchanged and green. eval/ untouched; no real
+model called. Not verified: a live direct-mode run against a real model
+(TRACEHOUND_* still unset — André's choice); the planner-prompt wording
+is exercised through scripted plans only.
+
+---

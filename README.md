@@ -222,17 +222,33 @@ relative to the repo), `TRACEHOUND_TLC_TIMEOUT` (seconds, default 300),
 ## Usage
 
 ```
-tracehound run <path-to-python-module>
+tracehound run <path-to-python-module> [--mode tla|direct]
 ```
 
 writes `runs/<id>/report.md`, `runs/<id>/report.html` and `runs/index.html`
 plus all intermediates. See PROGRESS.md for the actual verified behavior of
 each milestone.
 
+`--mode` selects the path (default `tla`):
+
+- `tla`: model -> TLA+ -> TLC -> a reproduction plan that follows the TLC
+  trace -> execution -> confirm-judge.
+- `direct`: skips TLA+/TLC. The model stage (with citation grounding) still
+  runs; for every accepted (grounded) invariant the model proposes a call
+  sequence and a check in the same plan format, and the harness executes it
+  against the original module — at most 3 attempts per invariant, sending
+  the concrete result back (validation problems, or the executed step log
+  and the public attributes after the last step). A false check goes to the
+  confirm-judge unchanged and fail-closed; its verdict is final. CONFIRMED
+  requires execution AND judge to agree; everything else is **not
+  demonstrated** — never "no violation", never proof that the module is
+  correct. The executed steps themselves must demonstrate the violation: a
+  state that only makes a later violation possible is not enough.
+
 ### Evaluating a directory of modules
 
 ```
-tracehound eval <dir> [--repeat N] [--resume]
+tracehound eval <dir> [--repeat N] [--resume] [--mode tla|direct]
 ```
 
 runs the full pipeline on every top-level `*.py` module in `<dir>` (sorted),
@@ -246,8 +262,12 @@ correct module a clean `none` is correct; a confirmed finding is a false
 alarm; unconfirmed/observation runs are an "unconfirmed signal" — never
 counted as correct. `--repeat N` runs each module N times and shows
 disagreement between runs; `--resume` skips finished runs with the same
-commit, model and module content (failed runs are never reused; an unknown
-commit or modified `src/` blocks reuse). One failing module never stops the
+mode, commit, model and module content (failed runs are never reused; an
+unknown commit or modified `src/` blocks reuse; runs from a different mode
+are never reused). The mode is recorded in `eval_meta.json` and the
+summaries. In direct mode a not-demonstrated run on a correct module is
+classified **no finding** — the harness demonstrated nothing, which is NOT
+a proof that the module is correct. One failing module never stops the
 rest — results are written as they arrive. Verdict logic is the pipeline's;
 the eval only classifies and presents. `eval/set1/expected.json` records
 the expectations from `eval/expected.md` (mod_d as it is, without the

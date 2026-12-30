@@ -70,6 +70,7 @@ _CLASS_ORDER = (
     "miss",
     "false alarm",
     "unconfirmed signal",
+    "no finding",
     "correct",
     "inconclusive",
     "no expectation",
@@ -82,9 +83,11 @@ executed steps are shown next to it so a human can judge; every other outcome
 is a miss (an observation is not grounded — never a hit). On a **correct**
 module a clean `none` is correct; a confirmed finding is a **false alarm**;
 an unconfirmed or observation run is an **unconfirmed signal** — never
-counted as correct. A run that is inconclusive or errored is **never counted
-as correct**. Modules without an expected.json entry are listed but not
-classified."""
+counted as correct. In **direct** mode a not-demonstrated run on a correct
+module is **no finding** — the harness demonstrated nothing; no finding is
+NOT a proof that the module is correct. A run that is inconclusive or errored
+is **never counted as correct**. Modules without an expected.json entry are
+listed but not classified."""
 
 
 class EvalError(Exception):
@@ -178,6 +181,11 @@ def _classify(expected: str | None, kind: str) -> tuple[str, bool]:
             return "correct", False
         if kind == "confirmed":
             return "false alarm", False
+        if kind == "not_demonstrated":
+            # Direct mode: nothing was demonstrated on a correct module.
+            # Its own class — deliberately NOT "correct": a not-demonstrated
+            # run is not a proof that the module is correct.
+            return "no finding", False
         if kind in ("unconfirmed", "observation"):
             # A bug signal the pipeline itself did not stand behind — its
             # own class, never counted as correct (review finding 3).
@@ -211,9 +219,10 @@ def _check_blocks(finding: dict, findings: list) -> list[dict]:
 
 
 def _write_eval_meta(
-    result: dict, module_path: Path, sha: str, model: str, commit: str
+    result: dict, module_path: Path, sha: str, model: str, commit: str,
+    mode: str = "tla",
 ) -> None:
-    """Resume identity for one fresh run: commit, model, module content."""
+    """Resume identity for one fresh run: mode, commit, model, module content."""
     if result["run_dir"] is None:
         return
     meta = {
@@ -221,6 +230,7 @@ def _write_eval_meta(
         "module_sha256": sha,
         "model": model,
         "commit": commit,
+        "mode": mode,
         "kind": result["kind"],
         "started_at": result["started_at"],
         "finished_at": result["finished_at"],
@@ -270,16 +280,19 @@ def _ensure_run_reports(run_dir: Path, runs_dir: Path) -> None:
         finding=data.get("finding") or {},
         findings=data.get("findings") or [],
         error=data.get("error") or "",
+        mode=data.get("mode") or "tla",
     )
     write_run_reports(record, runs_dir)
 
 
 def _find_resumable(
-    runs_dir: Path, sha: str, model: str, commit: str
+    runs_dir: Path, sha: str, model: str, commit: str, mode: str = "tla"
 ) -> list[Path]:
     """Run directories whose eval_meta.json matches (module content, model,
-    commit), that carry a pipeline.json record, and whose run SUCCEEDED
-    (empty error, genuine verdict kind) — chronological order."""
+    commit, MODE), that carry a pipeline.json record, and whose run SUCCEEDED
+    (empty error, genuine verdict kind) — chronological order. Runs from a
+    different mode are never reused (--resume must not mix modes); a meta
+    without a mode predates the feature and counts as the default "tla"."""
     matches: list[Path] = []
     if not runs_dir.is_dir():
         return matches
@@ -300,6 +313,7 @@ def _find_resumable(
             meta.get("module_sha256") == sha
             and meta.get("model") == model
             and meta.get("commit") == commit
+            and (meta.get("mode") or "tla") == mode
         ):
             matches.append(d)
     return matches
@@ -336,6 +350,7 @@ def _run_one(
     java: str | None,
     jar,
     module_name: str,
+    mode: str = "tla",
 ) -> dict:
     """One pipeline run of one module. An unexpected exception becomes an
     error result (inconclusive) — it never aborts the eval."""
@@ -348,6 +363,7 @@ def _run_one(
             java=java,
             jar=jar,
             module_name=module_name,
+            mode=mode,
         )
     except Exception as exc:  # noqa: BLE001 — isolation is the requirement
         return {
@@ -397,15 +413,20 @@ def run_eval(
     java: str | None = None,
     jar=None,
     module_name: str = "Model",
+    mode: str = "tla",
 ) -> dict:
     """Run the eval; returns the summary state. Summaries (md + html) are
     re-rendered into <eval_dir> after every run/reuse, so results exist as
-    they arrive."""
+    they arrive. ``mode`` selects the pipeline path ("tla" or "direct"); the
+    mode is recorded in eval_meta.json and the summaries, and --resume never
+    mixes runs from different modes."""
     eval_dir = Path(eval_dir).resolve()
     if not eval_dir.is_dir():
         raise EvalError(f"eval dir not found: {eval_dir}")
     if repeat < 1:
         raise EvalError("--repeat must be >= 1")
+    if mode not in ("tla", "direct"):
+        raise EvalError(f"unknown mode: {mode!r} (expected 'tla' or 'direct')")
     modules = _discover_modules(eval_dir)
     expected = _load_expected(eval_dir)
     names = {m.stem for m in modules}
@@ -438,6 +459,7 @@ def run_eval(
         "resume_blocked": resume_blocked,
         "repeat": repeat,
         "resume": resume,
+        "mode": mode,
         "started_at": _ts(),
         "finished_at": "",
         "modules": [],
@@ -464,7 +486,7 @@ def run_eval(
         try:
             sha = _module_sha256(module_path)
             reusable = (
-                _find_resumable(runs_dir, sha, config.model, commit)
+                _find_resumable(runs_dir, sha, config.model, commit, mode)
                 if (resume and reuse_allowed)
                 else []
             )
@@ -480,12 +502,14 @@ def run_eval(
             meta_commit = commit + ("+dirty" if src_dirty else "")
             for _ in range(repeat - len(entry["results"])):
                 result = _run_one(
-                    module_path, exp, config, runs_dir, java, jar, module_name
+                    module_path, exp, config, runs_dir, java, jar, module_name,
+                    mode,
                 )
                 # Failed runs are never recorded for resume (finding 1).
                 if _result_is_reusable(result):
                     _write_eval_meta(
-                        result, module_path, sha, config.model, meta_commit
+                        result, module_path, sha, config.model, meta_commit,
+                        mode,
                     )
                 entry["results"].append(result)
                 _flush()
@@ -546,6 +570,7 @@ def render_summary_md(state: dict) -> str:
         f"- started: {state['started_at']} · finished: "
         f"{state['finished_at'] or '(in progress)'}",
         f"- model: {state['model']} · commit: {state['commit']} · "
+        f"mode: {state.get('mode', 'tla')} · "
         f"repeat: {state['repeat']} · resume: "
         + ("yes" if state["resume"] else "no")
         + (
@@ -700,6 +725,9 @@ _CLASS_CSS = {
     "miss": "eval-miss",
     "false alarm": "eval-false-alarm",
     "unconfirmed signal": "eval-unconfirmed-signal",
+    # Deliberately the quiet inconclusive styling — never the green
+    # "correct" styling: no finding is not a proof of correctness.
+    "no finding": "eval-inconclusive",
     "correct": "eval-correct",
     "inconclusive": "eval-inconclusive",
     "no expectation": "eval-noexpect",
@@ -732,6 +760,7 @@ def render_summary_html(state: dict) -> str:
         f"<h1>tracehound eval — {_esc(state['dir_name'])}</h1>",
         '<p class="meta">model ' + _esc(state["model"])
         + " · commit " + _esc(state["commit"])
+        + " · mode " + _esc(state.get("mode", "tla"))
         + " · repeat " + _esc(state["repeat"])
         + " · resume " + ("yes" if state["resume"] else "no")
         + (
@@ -838,7 +867,10 @@ def render_summary_html(state: dict) -> str:
         "shown next to it so a human can judge; false alarms show theirs "
         "too. On a correct module a confirmed finding is a false alarm; "
         "unconfirmed or observation runs are an unconfirmed signal — never "
-        "counted as correct. A run that is inconclusive or errored is "
+        "counted as correct. In direct mode a not-demonstrated run on a "
+        "correct module is <strong>no finding</strong> — the harness "
+        "demonstrated nothing, and that is NOT a proof that the module is "
+        "correct. A run that is inconclusive or errored is "
         "never counted as correct. Verdict logic is the pipeline's; this "
         "summary only classifies and presents.",
         "</footer>",

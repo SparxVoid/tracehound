@@ -52,6 +52,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         java=java,
         jar=jar,
         module_name=args.module_name,
+        mode=args.mode,
     )
     # Report pages + the runs index: shared with `eval` (runreports).
     write_run_reports(record, args.runs_dir)
@@ -114,6 +115,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             java=java,
             jar=jar,
             module_name=args.module_name,
+            mode=args.mode,
         )
     except EvalError as exc:
         print(f"tracehound eval: {exc}", file=sys.stderr)
@@ -152,6 +154,14 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("path", help="path to the Python module to analyze")
     run_p.add_argument("--runs-dir", default="runs", help="where run directories are written (default: runs)")
     run_p.add_argument("--module-name", default="Model", help="TLA+ module name (default: Model)")
+    run_p.add_argument(
+        "--mode",
+        choices=("tla", "direct"),
+        default="tla",
+        help="'tla' (default): model -> TLA+ -> TLC -> reproduction plan; "
+             "'direct': the model proposes a call sequence and check that the "
+             "harness executes against the original module (no TLA+/TLC)",
+    )
     run_p.add_argument("--java", default=None, help="java executable (default: TRACEHOUND_JAVA or 'java')")
     run_p.add_argument("--jar", default=None, help="tla2tools.jar path (default: TRACEHOUND_JAR or auto)")
     eval_p = sub.add_parser(
@@ -160,9 +170,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     eval_p.add_argument("dir", help="directory of modules to evaluate (must contain expected.json)")
     eval_p.add_argument("--repeat", type=int, default=1, help="runs per module; disagreements between runs are shown (default: 1)")
-    eval_p.add_argument("--resume", action="store_true", help="skip finished runs (same commit, model and module content)")
+    eval_p.add_argument("--resume", action="store_true", help="skip finished runs (same mode, commit, model and module content)")
     eval_p.add_argument("--runs-dir", default="runs", help="where run directories are written (default: runs)")
     eval_p.add_argument("--module-name", default="Model", help="TLA+ module name (default: Model)")
+    eval_p.add_argument(
+        "--mode",
+        choices=("tla", "direct"),
+        default="tla",
+        help="'tla' (default): model -> TLA+ -> TLC -> reproduction plan; "
+             "'direct': the model proposes a call sequence and check that the "
+             "harness executes against the original module (no TLA+/TLC)",
+    )
     eval_p.add_argument("--java", default=None, help="java executable (default: TRACEHOUND_JAVA or 'java')")
     eval_p.add_argument("--jar", default=None, help="tla2tools.jar path (default: TRACEHOUND_JAR or auto)")
     args = parser.parse_args(argv)

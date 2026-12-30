@@ -255,6 +255,32 @@ def _normalize_action(name: str) -> str:
 _ACTION_LEAD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)")
 
 
+def _public_attr_snapshot(obj, limit: int = 40) -> list[str]:
+    """Public attributes of obj as 'name = repr' lines.
+
+    The state evidence direct mode sends back to the model after the last
+    executed step. Private names and callables are excluded (functions are
+    noise; state is what the model needs); values are repr-limited like the
+    step log. Harness-generated — never model-authored code.
+    """
+    out: list[str] = []
+    try:
+        names = sorted(n for n in dir(obj) if not n.startswith("_"))
+    except BaseException:
+        return out
+    for name in names:
+        if len(out) >= limit:
+            break
+        try:
+            value = getattr(obj, name)
+        except BaseException:
+            continue
+        if callable(value):
+            continue
+        out.append(f"{name} = {_short_repr(value)}")
+    return out
+
+
 def _extract_trace_actions(trace) -> list[str]:
     """The normalized action names of a TLC counterexample trace, in order.
 
@@ -570,8 +596,12 @@ def _validate_action_order(steps: list, trace, method_names: set[str] | None) ->
     return problems
 
 
-def validate_plan(plan, source_path, trace) -> list[str]:
-    """Validate an LLM-returned plan against the module source and the trace."""
+def validate_plan(plan, source_path, trace, *, check_trace_order: bool = True) -> list[str]:
+    """Validate an LLM-returned plan against the module source and the trace.
+
+    ``check_trace_order=False`` skips the trace-order rule (used by direct
+    mode, where there is no TLC trace); every other rule stays as it is.
+    """
     problems: list[str] = []
     if not isinstance(plan, dict):
         return ["the reply must be a JSON object with keys setup, steps and check"]
@@ -641,7 +671,8 @@ def validate_plan(plan, source_path, trace) -> list[str]:
                 result_names.add(rname)
 
     problems.extend(validate_check(plan.get("check"), {"obj"} | result_names))
-    problems.extend(_validate_action_order(steps, trace, method_names))
+    if check_trace_order:
+        problems.extend(_validate_action_order(steps, trace, method_names))
     return problems
 
 
@@ -732,6 +763,7 @@ def execute_plan(plan: dict, source_path, import_name: str) -> dict:
         "steps_total": len(plan.get("steps") or []),
         "check_value": None,
         "step_log": [],
+        "public_attributes": [],
     }
     try:
         mod = _load_target_module(source_path, import_name)
@@ -754,27 +786,30 @@ def execute_plan(plan: dict, source_path, import_name: str) -> dict:
     else:
         obj = mod
 
+    def _fail(error: str) -> dict:
+        # The snapshot is the state after the last completed step — the
+        # concrete evidence direct mode sends back to the model.
+        result["error"] = error
+        result["public_attributes"] = _public_attr_snapshot(obj)
+        return result
+
     results: dict = {}
     steps = plan.get("steps") or []
     for i, step in enumerate(steps):
         method = step.get("method")
         if not _is_public_name(method) or not hasattr(obj, method):
-            result["error"] = f"step {i + 1}: '{method}' is not a public method of the target"
-            return result
+            return _fail(f"step {i + 1}: '{method}' is not a public method of the target")
         fn = getattr(obj, method)
         if not callable(fn):
-            result["error"] = f"step {i + 1}: '{method}' is not callable"
-            return result
+            return _fail(f"step {i + 1}: '{method}' is not callable")
         try:
             args = _resolve_args(step.get("args") or [], results)
         except BaseException as exc:
-            result["error"] = f"step {i + 1}: {exc}"
-            return result
+            return _fail(f"step {i + 1}: {exc}")
         try:
             retval = fn(*args)
         except BaseException as exc:
-            result["error"] = f"step {i + 1} ({method}) raised: {type(exc).__name__}: {exc}"
-            return result
+            return _fail(f"step {i + 1} ({method}) raised: {type(exc).__name__}: {exc}")
         result["steps_completed"] = i + 1
         result["step_log"].append(
             f"{i + 1}. {method}({_format_args(step.get('args'))}) -> {_short_repr(retval)}"
@@ -783,6 +818,9 @@ def execute_plan(plan: dict, source_path, import_name: str) -> dict:
         if rname:
             results[rname] = retval
 
+    # Every step ran: the snapshot is the state after the last step (it also
+    # covers a check-evaluation failure below).
+    result["public_attributes"] = _public_attr_snapshot(obj)
     env = {"obj": obj}
     env.update(results)
     try:
