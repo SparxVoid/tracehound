@@ -1851,3 +1851,81 @@ mock LLM server only — no real model called. Not verified against a
 live model (TRACEHOUND_* still unset — André's choice).
 
 ---
+
+## Operator-hint follow-up: "/" disjunction lists and over-escaping — fix/spec-robustness, 2026-12-30 14:47 (Europe/Oslo) — verified, 211/211 tests
+
+André (2026-12-30, follow-up on 0c97466): the operator hints miss the
+most common real failures — two cases from real runs produced no hint.
+The deadlock change is approved.
+
+### Captured first (no invented error text)
+
+Real TLC output captured with small broken specs (fixtures in
+tests/fixtures/sany/, verbatim full output):
+
+- "/" disjunction list (`Next == Send / Reset / Wait`):
+  "Precedence conflict between ops / in block line X, col Y ... and /."
+  (under '***Parse Error***', position inline in the message).
+- Over-escaping, junction list (`\\/ X \\/ Y`, two backslashes in the
+  .tla file where one is correct): "The operator \ requires 2
+  arguments." with a 'line X, col Y' position line directly above.
+- Over-escaping, double-backslash form (`\\ X \\ Y`): "Precedence
+  conflict between ops \ in block line X, col Y ... and \." — the exact
+  message shape quoted from the real run. Note: in minimal captures the
+  junction-list shape yields the arity message and the double-backslash
+  shape yields the precedence conflict; the message depends on the
+  surrounding spec text. Both real shapes are captured and covered.
+- Unrelated precedence conflicts: `\lor`/`\land` (SANY's internal names
+  for `\/` and `/\`) produce "Precedence conflict between ops \lor ...
+  and \land." — captured as the no-hint negatives (both the literal
+  `\lor`/`\land` form and the `\/`+`/\` mix).
+- Over-escaping INSIDE an expression ("a \\/ b") was captured but is
+  NOT covered, on purpose: in an IF guard it falls through to "A
+  non-boolean expression (a set of the form S \ T) was used as the
+  condition of an IF.", and in an invariant to "TLC expected a boolean
+  value, but did not find one." — generic runtime/type errors that any
+  non-boolean expression would produce, not specific to over-escaping.
+  Saying so instead of guessing (per André's instruction).
+
+### Implementation (src/tracehound/spec.py)
+
+`_operator_hints` extended:
+
+- Case 1 — the precedence-conflict-"/" pattern yields the SAME hint as
+  "/" today, with the conflict's line and column.
+- Case 2 — both over-escaping shapes (the arity message with its
+  position line above; the precedence conflict on ops `\`) yield the
+  new hint: the operator has one backslash too many in the TLA+ text;
+  disjunction is `\/` and conjunction is `/\`; the JSON escaping must
+  produce exactly one backslash in the resulting .tla file.
+- The matchers key on the captured forms only: `ops / in block` and
+  `ops \ in block` (one backslash, then a space) cannot match
+  `ops \lor`/`ops \land` — unrelated precedence conflicts get no hint.
+- No rewriting or auto-correction of the model's TLA+ (feedback only).
+
+### Tests (TDD; RED confirmed first)
+
+- E2E (mock LLM + real TLC): `test_slash_disjunction_list_gets_hint`
+  (line 8, col 14 + the "/" hint), `test_overescaped_junction_gets_hint`
+  (over-escaping hint), `test_unrelated_precedence_conflict_gets_no_hint`
+  (guard).
+- Matcher pinned to the captured fixtures:
+  `test_operator_hints_cover_new_captured_shapes` (case 1, both
+  over-escaping shapes, both unrelated negatives).
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+211 passed in 340.65s (0:05:40)
+```
+
+207 pre-existing tests unchanged and green (the four original hint
+tests still pass — the new patterns do not fire on the old captures).
+eval/ untouched; mock LLM server only. Residual ambiguity (documented
+in the code comment): the arity message is also what a genuine `\`
+arity error would produce — the hint is still backslash-specific, and
+the junction-list over-escape is its dominant real cause. Not verified
+against a live model (TRACEHOUND_* still unset — André's choice).
+
+---

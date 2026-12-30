@@ -1,0 +1,30 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 82 and seed -2164746269547610208 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 28312] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\Users\User\AppData\Local\hermes\profiles\developer\cache\scratch\tlc-probe2\OverEscJunction.tla
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\Integers.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\_TLCTrace.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\Naturals.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\TLC.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\TLCExt.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\Sequences.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file C:\Users\User\AppData\Local\Temp\tlc-7248517222184452828\FiniteSets.tla (jar:file:/C:/dev/tracehound/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module OverEscJunction
+Semantic errors:
+
+*** Errors: 1
+
+line 9, col 5 to line 9, col 5 of module OverEscJunction
+
+The operator \ requires 2 arguments.
+
+
+Starting... (2026-12-30 15:31:55)
+Error: Parsing or semantic analysis failed.
+Finished in 00s at (2026-12-30 15:31:55)

@@ -1830,26 +1830,58 @@ def _error_region(output: str) -> str:
 #              (a 'line X, col Y' position line sits directly above)
 #   parse:     'Encountered "~" at line X, column Y and token "\\" '
 #              (SANY lexes "\~" as a backslash token followed by "~")
+#
+# Follow-up cases (also captured from real runs, fixtures in
+# tests/fixtures/sany/):
+#   "/" disjunction list ("Next == Send / Reset / Wait"):
+#       "Precedence conflict between ops / in block line X, col Y ... and /."
+#       -> the same "/" hint, with the conflict's line/column.
+#   over-escaping (one backslash too many in the .tla text):
+#       junction list "\\/ X \\/ Y" -> "The operator \ requires 2 arguments."
+#           (a 'line X, col Y' position line sits directly above)
+#       "\\ X \\ Y" -> "Precedence conflict between ops \ in block line X,
+#           col Y ... and \."
+#       -> the over-escaping hint (one backslash too many; disjunction "\/",
+#       conjunction "/\\"; the JSON escaping must produce exactly one
+#       backslash in the resulting .tla file).
+#   Unrelated precedence conflicts (e.g. ops \lor ... \land) get NO hint.
+#   Over-escaping INSIDE an expression ("a \\/ b") was captured but is NOT
+#   covered: it falls through to generic TLC runtime errors ("TLC expected
+#   a boolean value, but did not find one." / "A non-boolean expression (a
+#   set of the form S \ T) was used as the condition of an IF."), which are
+#   not specific to over-escaping — saying so instead of guessing.
 
 _SLASH_SYMBOL_MARK = "Could not find declaration or definition of symbol '/'."
 _SLASH_INFIX_RE = re.compile(r"Couldn't resolve infix operator symbol `/'\.")
+_PRECEDENCE_SLASH_RE = re.compile(
+    r"Precedence conflict between ops / in block line (\d+), col (\d+)"
+)
 _BSLASH_TILDE_RE = re.compile(
     r'Encountered "~" at line (\d+), column (\d+) and token "\\\\"'
 )
+_PRECEDENCE_BSLASH_RE = re.compile(
+    r"Precedence conflict between ops \\ in block line (\d+), col (\d+)"
+)
+_BSLASH_ARITY_MARK = "The operator \\ requires 2 arguments."
 _LINE_COL_RE = re.compile(r"line (\d+), col (\d+)")
 
 
 def _operator_hints(output: str) -> list[str]:
-    """Short hints for the two recurring operator mistakes; [] otherwise.
+    """Short hints for the recurring operator mistakes; [] otherwise.
 
     One hint per mistake type. The slash hint carries the position of the
     '/' token when SANY printed one (the 'line X, col Y' line above the
-    message); the backslash-tilde hint carries the 'Encountered' position.
+    message, or inline in a precedence conflict). The over-escaping hint
+    carries the position of the offending over-escape (a 'line X, col Y'
+    line above the arity message, or inline in a precedence conflict). The
+    backslash-tilde hint carries the 'Encountered' position.
     """
     pos: tuple[int, int] | None = None
     slash_pos: tuple[int, int] | None = None
     slash_seen = False
     btilde_pos: tuple[int, int] | None = None
+    overesc_pos: tuple[int, int] | None = None
+    arity_seen = False
     for line in output.splitlines():
         m = _LINE_COL_RE.search(line)
         if m:
@@ -1858,9 +1890,21 @@ def _operator_hints(output: str) -> list[str]:
             slash_seen = True
             if slash_pos is None:
                 slash_pos = pos
+        m3 = _PRECEDENCE_SLASH_RE.search(line)
+        if m3:
+            slash_seen = True
+            if slash_pos is None:
+                slash_pos = (int(m3.group(1)), int(m3.group(2)))
         m2 = _BSLASH_TILDE_RE.search(line)
         if m2:
             btilde_pos = (int(m2.group(1)), int(m2.group(2)))
+        m4 = _PRECEDENCE_BSLASH_RE.search(line)
+        if m4 and overesc_pos is None:
+            overesc_pos = (int(m4.group(1)), int(m4.group(2)))
+        if _BSLASH_ARITY_MARK in line:
+            arity_seen = True
+            if overesc_pos is None:
+                overesc_pos = pos
     hints: list[str] = []
     if slash_seen:
         if slash_pos is not None:
@@ -1879,6 +1923,22 @@ def _operator_hints(output: str) -> list[str]:
             f"hint: line {btilde_pos[0]}, col {btilde_pos[1]} — '\\~' is not "
             "a TLA+ operator; negation is written '~' (no backslash)."
         )
+    if arity_seen or overesc_pos is not None:
+        if overesc_pos is not None:
+            hints.append(
+                f"hint: line {overesc_pos[0]}, col {overesc_pos[1]} — the "
+                "operator has one backslash too many in the TLA+ text; "
+                "disjunction is '\\/' and conjunction is '/\\'; the JSON "
+                "escaping must produce exactly one backslash in the resulting "
+                ".tla file."
+            )
+        else:
+            hints.append(
+                "hint — the operator has one backslash too many in the TLA+ "
+                "text; disjunction is '\\/' and conjunction is '/\\'; the "
+                "JSON escaping must produce exactly one backslash in the "
+                "resulting .tla file."
+            )
     return hints
 
 

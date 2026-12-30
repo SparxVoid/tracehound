@@ -1,0 +1,31 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 66 and seed -393086119478674130 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 35156] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\Users\User\AppData\Local\hermes\profiles\developer\cache\scratch\tlc-probe2\V2.tla
+***Parse Error***
+
+  Precedence conflict between ops \ in block line 7, col 10 to line 7, col 10 of module V2 and \.
+
+Residual stack trace follows:
+ExtendableExpr starting at line 7, column 12.
+ExtendableExpr starting at line 7, column 9.
+Expression starting at line 7, column 9.
+Definition starting at line 7, column 1.
+Module body starting at line 3, column 1.
+
+
+Fatal errors while parsing TLA+ spec in file V2
+
+In module V2
+
+Could not parse module V2 from file V2.tla
+*** Errors: 1
+
+In module V2
+
+Could not parse module V2 from file V2.tla
+
+
+
+Starting... (2026-12-30 15:32:52)
+Error: Parsing or semantic analysis failed.
+Finished in 00s at (2026-12-30 15:32:52)

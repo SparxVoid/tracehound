@@ -95,6 +95,51 @@ bounded == \\~(retries > 3)
 ====
 """
 
+# Follow-up cases (real runs): a list of disjuncts written with "/", a
+# junction list with over-escaped disjunctions (two backslashes in the .tla
+# file where one is correct), and an UNRELATED precedence conflict (between
+# \lor and \land — SANY's internal names for \/ and /\).
+SLASH_LIST_BROKEN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Reset == retries' = 0
+Wait == retries' = retries
+Next == Send / Reset / Wait
+Spec == Init /\\ [][Next]_retries
+bounded == retries <= 3
+====
+"""
+
+OVERESC_JUNCTION_BROKEN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Reset == retries' = 0
+Next ==
+    \\\\/ Send
+    \\\\/ Reset
+Spec == Init /\\ [][Next]_retries
+bounded == retries <= 3
+====
+"""
+
+LOR_LAND_BROKEN_TLA = """\
+---- MODULE Model ----
+EXTENDS Integers
+VARIABLE retries
+Init == retries = 0
+Send == retries' = IF retries < 3 THEN retries + 1 ELSE retries
+Next == Send
+Spec == Init /\\ [][Next]_retries
+bounded == (retries <= 3) \\lor (retries >= 0) \\land TRUE
+====
+"""
+
 INFINITE_TLA = """\
 ---- MODULE Model ----
 EXTENDS Integers
@@ -259,6 +304,91 @@ def test_operator_hints_match_captured_sany_output():
     assert "'~'" in btilde_hints[0]
 
     assert _operator_hints("Error: Parsing or semantic analysis failed.\n") == []
+
+
+def test_slash_disjunction_list_gets_hint():
+    """A list of disjuncts written with "/" ("Next == Send / Reset / Wait")
+    is the most common real "/" failure: SANY reports a precedence conflict
+    between ops "/". The feedback gets the same hint as for "/" today, with
+    the line and column from the conflict."""
+    with MockLLMServer(responses=[_reply(SLASH_LIST_BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    # the full error region is kept as it is today
+    assert "Precedence conflict between ops / in block" in feedback
+    hints = [ln for ln in feedback.splitlines() if ln.startswith("hint")]
+    assert len(hints) == 1
+    assert "line 8, col 14" in hints[0]
+    assert "'/'" in hints[0] and "\\/" in hints[0]
+
+
+def test_overescaped_junction_gets_hint():
+    """A junction list whose disjunctions carry one backslash too many in
+    the .tla file gets the over-escaping hint: one backslash too many, the
+    correct operators (disjunction \\/, conjunction /\\) and the JSON-
+    escaping requirement."""
+    with MockLLMServer(responses=[_reply(OVERESC_JUNCTION_BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    # the full error region is kept as it is today
+    assert "requires 2 arguments" in feedback
+    hints = [ln for ln in feedback.splitlines() if ln.startswith("hint")]
+    assert len(hints) == 1
+    assert "line 8" in hints[0] and "col 5" in hints[0]
+    assert "one backslash too many" in hints[0]
+    assert "\\/" in hints[0] and "/\\" in hints[0] and "JSON" in hints[0]
+
+
+def test_unrelated_precedence_conflict_gets_no_hint():
+    """No hint for unrelated precedence conflicts: a conflict between
+    \\lor and \\land (SANY's internal names for \\/ and /\\) is not one of
+    the operator mistakes — the feedback carries no hint line."""
+    with MockLLMServer(responses=[_reply(LOR_LAND_BROKEN_TLA), _reply(VALID_TLA)]) as srv:
+        artifacts = build_spec(_client(srv.base_url), MODEL, jar=JAR)
+    assert artifacts.attempts == 2
+    feedback = srv.requests[1]["body"]["messages"][-1]["content"]
+    assert "Precedence conflict" in feedback
+    assert not any(ln.startswith("hint") for ln in feedback.splitlines())
+
+
+def test_operator_hints_cover_new_captured_shapes():
+    """The hint matcher is pinned to the REAL captured SANY/TLC output of
+    the follow-up cases (tests/fixtures/sany/): the "/" disjunction list
+    and both over-escaping shapes get their hints with the captured
+    positions; precedence conflicts between other operators get none."""
+    from tracehound.spec import _operator_hints
+
+    fixtures = REPO_ROOT / "tests" / "fixtures" / "sany"
+
+    def out(name: str) -> str:
+        return (fixtures / name).read_text(encoding="utf-8")
+
+    # Case 1: the "/" disjunction list — same hint as for "/", line/col.
+    list_hints = _operator_hints(out("slash_disjunction_list.txt"))
+    assert len(list_hints) == 1
+    assert "line 8, col 14" in list_hints[0]
+    assert "'/'" in list_hints[0] and "\\/" in list_hints[0]
+
+    # Case 2a: junction-list over-escaping (the arity message).
+    junction_hints = _operator_hints(out("overescaped_junction.txt"))
+    assert len(junction_hints) == 1
+    assert "line 9, col 5" in junction_hints[0]
+    assert "one backslash too many" in junction_hints[0]
+    assert "\\/" in junction_hints[0] and "/\\" in junction_hints[0]
+    assert "JSON" in junction_hints[0]
+
+    # Case 2b: the double-backslash precedence conflict (the message shape
+    # quoted from the real run).
+    prec_hints = _operator_hints(out("overescaped_precedence.txt"))
+    assert len(prec_hints) == 1
+    assert "line 7, col 10" in prec_hints[0]
+    assert "one backslash too many" in prec_hints[0]
+
+    # Unrelated precedence conflicts: no hints.
+    assert _operator_hints(out("precedence_conflict_lor_land.txt")) == []
+    assert _operator_hints(out("precedence_conflict_or_and.txt")) == []
 
 
 def test_timeout_is_fed_back_as_unbounded_state_space():

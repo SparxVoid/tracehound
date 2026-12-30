@@ -1,0 +1,31 @@
+TLC2 Version 2026.12.26.220436 (rev: 26dcc43)
+Running breadth-first search Model-Checking with fp 79 and seed 2172763744204055940 with 1 worker on 20 cores with 13952MB heap and 64MB offheap memory [pid: 24240] (Windows 11 10.0 aarch64, Microsoft 17.0.21.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file C:\Users\User\AppData\Local\hermes\profiles\developer\cache\scratch\tlc-probe2\SlashList.tla
+***Parse Error***
+
+  Precedence conflict between ops / in block line 8, col 14 to line 8, col 14 of module SlashList and /.
+
+Residual stack trace follows:
+ExtendableExpr starting at line 8, column 16.
+ExtendableExpr starting at line 8, column 9.
+Expression starting at line 8, column 9.
+Definition starting at line 8, column 1.
+Module body starting at line 3, column 1.
+
+
+Fatal errors while parsing TLA+ spec in file SlashList
+
+In module SlashList
+
+Could not parse module SlashList from file SlashList.tla
+*** Errors: 1
+
+In module SlashList
+
+Could not parse module SlashList from file SlashList.tla
+
+
+
+Starting... (2026-12-30 15:31:54)
+Error: Parsing or semantic analysis failed.
+Finished in 00s at (2026-12-30 15:31:54)
