@@ -145,6 +145,10 @@ def test_demo_end_to_end_confirmed(tmp_path, monkeypatch):
                     "witnesses": {"acked_not_pending": {
                         "buffer": [], "acked": ["a"], "retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        # CONFIRMED requires the confirm-judge's explicit approval: the check
+        # must follow from the cited requirement alone.
+        json.dumps({"follows": True,
+                    "reason": "the check captures exactly the requirement"}),
     ]
     with MockLLMServer(responses=responses) as srv:
         monkeypatch.setenv("TRACEHOUND_BASE_URL", srv.base_url)

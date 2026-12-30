@@ -115,6 +115,13 @@ VERIFY_ACCEPT = json.dumps(
     {"verdict": "accept", "reason": "the docstring states the bound explicitly"}
 )
 
+# The confirm-judge's explicit approval (purpose "confirm-judge"): a
+# confirmed run needs one more scripted response — CONFIRMED requires the
+# judge's approval, so every fixture with a confirmed run scripts it.
+JUDGE_APPROVE = json.dumps(
+    {"follows": True, "reason": "the check captures exactly the requirement"}
+)
+
 
 def _set_env(monkeypatch, base_url: str) -> None:
     monkeypatch.setenv("TRACEHOUND_BASE_URL", base_url)
@@ -149,6 +156,7 @@ def test_eval_classifies_runs_and_writes_summaries(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
         # correct_mod: spec passes -> no repro call
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
@@ -209,6 +217,7 @@ def test_eval_repeat_shows_disagreement(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
         # run 2: none (passing spec)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
@@ -263,6 +272,7 @@ def test_eval_failing_module_does_not_stop_the_rest(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
         # zeta_mod: spec passes
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
@@ -296,18 +306,20 @@ def test_eval_resume_skips_finished_runs(tmp_path, monkeypatch):
     d = _eval_dir(tmp_path, {"buggy_mod": BUGGY_MOD}, {"buggy_mod": "buggy"})
     runs_dir = tmp_path / "runs"
     responses = [
-        # first eval: one run (4 calls)
+        # first eval: one run (5 calls: model, verify, spec, repro, judge)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
-        # after the content change, --resume re-runs the module (4 calls)
+        JUDGE_APPROVE,
+        # after the content change, --resume re-runs the module (5 calls)
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -326,7 +338,7 @@ def test_eval_resume_skips_finished_runs(tmp_path, monkeypatch):
         # Changed module content -> resume re-runs the module.
         (d / "buggy_mod.py").write_text(BUGGY_MOD + "\n# touched\n", encoding="utf-8")
         assert main(["eval", str(d), "--runs-dir", str(runs_dir), "--resume"]) == 0
-        assert len(srv.requests) == calls_after_first + 4
+        assert len(srv.requests) == calls_after_first + 5  # 5 calls: model, verify, spec, repro, judge
         assert len([p for p in runs_dir.iterdir() if p.is_dir()]) == 2
 
 
@@ -400,11 +412,12 @@ def test_eval_resume_does_not_reuse_failed_runs(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         monkeypatch.setenv("TRACEHOUND_BASE_URL", srv.base_url)
         assert main(["eval", str(d), "--runs-dir", str(runs_dir), "--resume"]) == 0
-        assert len(srv.requests) == 4  # re-ran: the failed run was NOT reused
+        assert len(srv.requests) == 5  # re-ran: the failed run was NOT reused (5 calls incl. judge)
         assert len([p for p in runs_dir.iterdir() if p.is_dir()]) == 2
 
 
@@ -426,6 +439,7 @@ def test_eval_summary_links_all_exist(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
         json.dumps(MODEL_JSON),
         VERIFY_ACCEPT,
         json.dumps({"tla": PASSING_TLA, "cfg": CFG, "assumptions": [],
@@ -468,6 +482,7 @@ def test_eval_resume_recreates_missing_report_pages(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -530,6 +545,7 @@ def test_eval_false_alarm_shows_check_and_steps(tmp_path, monkeypatch):
         # confirmed on a correct module -> false alarm (the wrong-check
         # scenario the repro docstring warns about).
         json.dumps({"steps": REPRO_PLAN["steps"], "check": "r4"}),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -567,6 +583,7 @@ def test_eval_resume_blocked_when_src_dirty_or_commit_unknown(
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ] * 2  # two fresh runs if reuse is blocked
 
     # Phase 1: tracked files under src/ modified.
@@ -580,7 +597,7 @@ def test_eval_resume_blocked_when_src_dirty_or_commit_unknown(
         assert main(
             ["eval", str(d1), "--runs-dir", str(p1 / "runs"), "--resume"]
         ) == 0
-        assert len(srv.requests) == 8  # reuse blocked: both evals ran fresh
+        assert len(srv.requests) == 10  # reuse blocked: both evals ran fresh (5 calls each)
     md = (d1 / "summary.md").read_text(encoding="utf-8")
     assert "never reused" in md
     assert "blocked" in md
@@ -596,7 +613,7 @@ def test_eval_resume_blocked_when_src_dirty_or_commit_unknown(
         assert main(
             ["eval", str(d2), "--runs-dir", str(p2 / "runs"), "--resume"]
         ) == 0
-        assert len(srv.requests) == 8  # reuse blocked again
+        assert len(srv.requests) == 10  # reuse blocked again (5 calls per run)
     md2 = (d2 / "summary.md").read_text(encoding="utf-8")
     assert "never reused" in md2
     assert "blocked" in md2

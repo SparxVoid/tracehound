@@ -108,6 +108,25 @@ CLASS_GOOD_PLAN = {
     "check": "len(obj.successes) <= obj.limit",
 }
 
+# A check that DEMANDS MORE than the cited requirement: the requirement is
+# "successes never exceed the limit" (len(successes) <= limit), but this check
+# also demands obj.count < obj.limit — a condition the requirement does not
+# impose. On the FIXED Counter (3 successes, limit 3) the requirement HOLDS
+# yet the check is FALSE (obj.count < obj.limit is 3 < 3), so a naive
+# confirmation would be a false positive. The confirm-judge must catch this.
+OVERREACH_PLAN = {
+    "setup": {"class": "Counter", "args": [3]},
+    "steps": [{"method": "increment"} for _ in range(4)],
+    "check": "len(obj.successes) <= obj.limit and obj.count < obj.limit",
+}
+
+# The confirm-judge's explicit approval: the check follows from the cited
+# requirement alone. CONFIRMED requires it — every scripted confirmed run
+# needs one more mock response for this independent call.
+JUDGE_APPROVE = json.dumps(
+    {"follows": True, "reason": "the check captures exactly the requirement"}
+)
+
 # --- correct Inbox (review shape B) ------------------------------------------
 INBOX_SOURCE = """\
 class Inbox:
@@ -202,7 +221,7 @@ def _write_source(tmp_path: Path, source: str, name: str = "retry_counter.py") -
 
 def test_confirmed_on_buggy_code(tmp_path):
     source = _write_source(tmp_path, BUGGY_SOURCE)
-    with MockLLMServer(responses=[_reply(GOOD_PLAN)]) as srv:
+    with MockLLMServer(responses=[_reply(GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
             workdir=tmp_path / "work",
@@ -231,7 +250,7 @@ def test_unconfirmed_on_fixed_code(tmp_path):
 def test_confirmed_on_buggy_class_setup(tmp_path):
     """The setup path: instantiate the class, run the steps, evaluate the check."""
     source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
-    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN)]) as srv:
+    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, CLASS_TRACE,
             "success_bound", "successes never exceed the limit",
@@ -241,6 +260,136 @@ def test_confirmed_on_buggy_class_setup(tmp_path):
     assert result.confirmed
     assert result.check_value is False
     assert len(result.step_log) == 4
+
+
+def test_overreaching_check_is_judged_unconfirmed(tmp_path):
+    """A confirmed finding can rest on a check that DEMANDS MORE than the
+    cited requirement. Seen live: requirement "transmitted at most
+    MAX_TRANSMISSIONS times", check "len(obj.wire) <= 3 and
+    obj.tries[1] == len(obj.wire)", false after one send — the second
+    conjunct is not part of the requirement, so the false check did not
+    prove the requirement was violated. Before reporting CONFIRMED an
+    independent LLM call judges whether the check follows from the cited
+    requirement alone; if not, the finding is reported unconfirmed with the
+    judge's reason. Here the requirement HOLDS on the fixed Counter yet the
+    overreaching check is false — the judge must downgrade it."""
+    source = _write_source(tmp_path, CLASS_FIXED_SOURCE, name="counter.py")
+    judge_no = json.dumps({
+        "follows": False,
+        "reason": "the check also demands obj.count < obj.limit, which the "
+                  "requirement does not impose",
+    })
+    with MockLLMServer(responses=[_reply(OVERREACH_PLAN), judge_no]) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert result.confirmed is False
+    assert result.check_value is False  # the check itself ran and was false
+    # the judge's reason is reported
+    assert any("obj.count < obj.limit" in p for p in result.problems)
+    # the judge is an INDEPENDENT call: plan + judge = two LLM requests
+    assert len(srv.requests) == 2
+
+
+def test_faithful_check_stays_confirmed_when_judged(tmp_path):
+    """The judge confirms a faithful check: the buggy Counter lets the
+    successes exceed the limit, the check captures exactly the requirement,
+    it evaluates false, and the independent judge finds it follows from the
+    requirement alone -> the finding stays CONFIRMED. The judge can only
+    downgrade, never upgrade an unconfirmed finding."""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    judge_yes = json.dumps({"follows": True, "reason": "the check captures the requirement"})
+    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN), judge_yes]) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "confirmed"
+    assert result.confirmed
+    assert result.check_value is False
+    assert len(srv.requests) == 2  # plan + judge
+
+
+def test_judge_failure_downgrades_confirmed_to_unconfirmed(tmp_path):
+    """CONFIRMED requires the judge's explicit approval. When the judge call
+    itself fails (endpoint error, retries exhausted), nobody approved the
+    check: the finding is reported unconfirmed with the reason — a
+    confirmation that could not be independently judged is not a
+    confirmation."""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    # The script holds only the plan reply: the judge call hits the
+    # exhausted script (HTTP 500, retries exhausted -> LLMError).
+    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN)]) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert result.confirmed is False
+    assert result.check_value is False  # the check itself ran and was false
+    assert any("confirm-judge" in p for p in result.problems)
+
+
+def test_judge_timeout_downgrades_confirmed_to_unconfirmed(tmp_path):
+    """A judge that times out has not approved: unconfirmed with the reason.
+    (The timed-out request is not retried — resending the identical request
+    would only burn the module time budget.)"""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    with MockLLMServer(responses=[_reply(CLASS_GOOD_PLAN), "__sleep__:2"]) as srv:
+        client = LLMClient(
+            base_url=srv.base_url, model="mock-model", api_key="***",
+            retry_backoff_s=0.01, timeout=0.3,
+        )
+        result = reproduce(
+            client, source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert result.confirmed is False
+    assert any("timed out" in p for p in result.problems)
+
+
+def test_judge_unparseable_answer_downgrades_confirmed_to_unconfirmed(tmp_path):
+    """A reply with no extractable verdict JSON is not an approval:
+    unconfirmed with the reason."""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    with MockLLMServer(
+        responses=[_reply(CLASS_GOOD_PLAN), "the check looks reasonable to me"]
+    ) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert result.confirmed is False
+    assert any("unparseable" in p for p in result.problems)
+    assert len(srv.requests) == 2  # plan + judge
+
+
+def test_judge_without_explicit_approval_downgrades_confirmed(tmp_path):
+    """CONFIRMED requires an EXPLICIT approval: a verdict JSON without a
+    usable ``follows`` value is not an approval — unconfirmed with the
+    reason."""
+    source = _write_source(tmp_path, CLASS_BUGGY_SOURCE, name="counter.py")
+    with MockLLMServer(
+        responses=[_reply(CLASS_GOOD_PLAN), json.dumps({"reason": "looks fine"})]
+    ) as srv:
+        result = reproduce(
+            _client(srv.base_url), source, CLASS_TRACE,
+            "success_bound", "successes never exceed the limit",
+            workdir=tmp_path / "work",
+        )
+    assert result.status == "unconfirmed"
+    assert result.confirmed is False
+    assert any("confirm-judge" in p for p in result.problems)
+    assert len(srv.requests) == 2  # plan + judge
 
 
 def test_unconfirmed_on_fixed_class(tmp_path):
@@ -295,7 +444,7 @@ def test_wrong_step_count_is_fed_back(tmp_path):
         ],
         "check": "not (r1 and r2 and r3)",
     }
-    with MockLLMServer(responses=[_reply(too_few), _reply(GOOD_PLAN)]) as srv:
+    with MockLLMServer(responses=[_reply(too_few), _reply(GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
             workdir=tmp_path / "work",
@@ -496,7 +645,7 @@ def test_relative_workdir_confirmed(tmp_path, monkeypatch):
     against the child's cwd. Paths are now absolute; the verdict is real."""
     monkeypatch.chdir(tmp_path)
     source = _write_source(tmp_path, BUGGY_SOURCE)
-    with MockLLMServer(responses=[_reply(GOOD_PLAN)]) as srv:
+    with MockLLMServer(responses=[_reply(GOOD_PLAN), JUDGE_APPROVE]) as srv:
         result = reproduce(
             _client(srv.base_url), source, TRACE, INVARIANT_NAME, INVARIANT_DESC,
             workdir="relwork",  # relative on purpose

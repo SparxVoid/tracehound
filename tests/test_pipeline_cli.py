@@ -102,6 +102,13 @@ REPRO_PLAN = {
     "check": "not (r1 and r2 and r3 and r4)",
 }
 
+# The confirm-judge's explicit approval (purpose "confirm-judge"): a
+# confirmed run needs one more scripted response — CONFIRMED requires the
+# judge's approval, so every fixture that ends CONFIRMED scripts it.
+JUDGE_APPROVE = json.dumps(
+    {"follows": True, "reason": "the check captures exactly the requirement"}
+)
+
 
 def _write_source(tmp_path: Path, source: str) -> Path:
     p = tmp_path / "retry_counter.py"
@@ -131,6 +138,7 @@ def test_full_confirmed_run(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -452,6 +460,7 @@ def test_cli_relative_runs_dir(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -544,6 +553,7 @@ def test_report_names_violated_invariant(tmp_path, monkeypatch):
         json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": [],
                     "witnesses": {"non_negative": {"x": 4}, "upper_bound": {"x": 4}}}),
         json.dumps(REPRO_TWO_INV),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -635,6 +645,7 @@ def test_observation_for_ungrounded_invariant(tmp_path, monkeypatch):
         json.dumps({"tla": MIXED_TLA, "cfg": MIXED_CFG, "assumptions": [],
                     "witnesses": {"upper_seven": {"x": 4}, "invented": {"x": 4}}}),
         json.dumps(REPRO_MIXED),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -780,6 +791,7 @@ def test_cli_writes_html_report_and_index(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -829,6 +841,7 @@ def test_spec_attempts_saved_in_run_dir(tmp_path, monkeypatch):
         json.dumps({"tla": VIOLATING_TLA, "cfg": CFG, "assumptions": [],
                     "witnesses": {"success_bound": {"retries": 4}}}),
         json.dumps(REPRO_PLAN),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)
@@ -896,6 +909,7 @@ def test_report_labels_passed_invariant_not_checked(tmp_path, monkeypatch):
         json.dumps({"tla": TWO_INV_TLA, "cfg": TWO_INV_CFG, "assumptions": [],
                     "witnesses": {"non_negative": {"x": 4}, "upper_bound": {"x": 4}}}),
         json.dumps(REPRO_TWO_INV),
+        JUDGE_APPROVE,
     ]
     with MockLLMServer(responses=responses) as srv:
         _set_env(monkeypatch, srv.base_url)

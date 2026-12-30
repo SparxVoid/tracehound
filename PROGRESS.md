@@ -1576,6 +1576,74 @@ verified against a live model (TRACEHOUND_* still unset — André's choice).
 
 ---
 
+## Confirm-judge gate: CONFIRMED requires explicit judge approval — fix/parse-and-check, 2026-12-30 07:08 (Europe/Oslo) — verified, 198/198 tests
 
+André (2026-12-30): a confirmed finding could rest on a check that
+demanded more than the cited requirement. Seen live: requirement
+"transmitted at most MAX_TRANSMISSIONS times", check
+`len(obj.wire) <= 3 and obj.tries[1] == len(obj.wire)`, false after one
+send — reported CONFIRMED although the second conjunct is not part of
+the requirement. Decision (André, not to be reconsidered): CONFIRMED
+requires an explicit approval from a judge call; rejection, failure,
+timeout or an unparseable answer → UNCONFIRMED with the reason.
 
+Branch context: 2de4b06 (parse-error line/column feedback, regression
+from 447ee33) is the first commit on this branch; its verification is
+in its commit message (test_spec_stage.py 52/52).
 
+### Implementation (src/tracehound/repro.py)
+
+- `_judge_check_fidelity(client, name, description, check)`: independent
+  LLM call (purpose `confirm-judge`, temperature 0) — does the CHECK
+  follow from the cited REQUIREMENT alone (demand no more than it)?
+  Reply schema `{"follows": bool, "reason": str}`.
+- Wired into `reproduce()` only when the harness verdict is `confirmed`
+  (every step ran, check false). Approval → stays confirmed; anything
+  else → `unconfirmed` with the reason.
+- Fail-closed by decision: judge rejects, `LLMError` (endpoint failure,
+  timeout, retries exhausted), unparseable reply, or a verdict without a
+  usable `follows` value → unconfirmed with the reason. Only an explicit
+  `follows: true` (or "true"/"yes") confirms. `BudgetExceeded` is
+  deliberately NOT caught — the hard stop propagates and the run is
+  reported inconclusive.
+- Module docstring + comment block updated: the "wrong check expression"
+  trust surface is now judged; a confirmation that could not be
+  independently judged is not a confirmation.
+
+### Tests (mock LLM server only; 4 new, RED confirmed first)
+
+- `test_judge_failure_downgrades_confirmed_to_unconfirmed` — exhausted
+  script → judge LLMError → unconfirmed.
+- `test_judge_timeout_downgrades_confirmed_to_unconfirmed` — 0.3 s client
+  timeout on `__sleep__:2` → unconfirmed ("timed out").
+- `test_judge_unparseable_answer_downgrades_confirmed_to_unconfirmed` —
+  reply with no JSON → unconfirmed ("unparseable").
+- `test_judge_without_explicit_approval_downgrades_confirmed` — verdict
+  dict without `follows` → unconfirmed.
+- Existing judge tests (overreach judged unconfirmed with the judge's
+  reason; faithful check stays confirmed) unchanged and passing.
+
+### Fixture adaptation (André-approved: extra judge response, assertions unchanged)
+
+Every scripted CONFIRMED run gains one mock judge response
+(`JUDGE_APPROVE`): test_repro_stage.py (4 fixtures), test_pipeline_cli.py
+(7), test_eval_cmd.py (9), test_demo_e2e.py (1). Three eval resume tests
+asserted exact LLM request counts encoding "4 calls per confirmed run"
+(test_eval_cmd.py: `calls_after_first + 4`, `== 4`, `== 8`); the judge
+adds a fifth request per confirmed run, so André approved updating those
+count literals (`+ 5`, `== 5`, `== 10`). No other assertion changed;
+eval/ untouched; no test weakened.
+
+### Verification
+
+```text
+$ .venv/Scripts/python.exe -m pytest
+198 passed in 280.95s (0:04:40)
+```
+
+Per file: test_repro_stage 28/28, test_pipeline_cli 22/22,
+test_eval_cmd 12/12, test_demo_e2e 1/1 (real TLC + real harness). Not
+verified against a live model (TRACEHOUND_* still unset — André's
+choice).
+
+---

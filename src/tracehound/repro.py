@@ -37,21 +37,32 @@ minimal allowlisted environment (review finding 2) and a wall-clock timeout.
 The child writes ``repro_result.json``; the harness reads it for the verdict.
 
 Confirmation rule: a finding counts as **confirmed** only when the harness ran
-EVERY step and the ``check`` evaluated to **false** on the original code. If
-the check evaluated to true the finding is **unconfirmed**. If the plan could
-not be executed to completion (import failure, a step raised, the check could
-not be evaluated, the runner produced no result, or the plan never passed
-validation) the run is an **error** — a run that produced no verdict is never
-reported as 'unconfirmed' (review finding 3).
+EVERY step, the ``check`` evaluated to **false** on the original code, AND an
+independent judge call (purpose ``confirm-judge``) explicitly approves the
+check: it follows from the cited requirement alone — demands no more than the
+requirement imposes. CONFIRMED requires that explicit approval. If the check
+evaluated to true, the judge finds the check demands more than the requirement,
+the judge call fails or times out, or its verdict is unusable, the finding is
+**unconfirmed** with the reason (an intended verdict change). If the plan
+could not be executed to completion (import failure, a step raised, the check
+could not be evaluated, the runner produced no result, or the plan never
+passed validation) the run is an **error** — a run that produced no verdict is
+never reported as 'unconfirmed' (review finding 3).
 
 What this still cannot prove (documented limitation):
 
-- A WRONG CHECK EXPRESSION. The harness verifies the check's *form* (allowlisted
-  operations, references real state) and evaluates it honestly, but it cannot
-  verify that the check *semantically captures the invariant*. A plan whose
-  check is false on correct code — e.g. ``len(obj.effects) > 100`` — would be
-  reported CONFIRMED even though the module is fine. The check is LLM-authored;
-  its correctness against the invariant is the residual trust surface.
+- A WRONG CHECK EXPRESSION (now judged, not eliminated). The harness verifies
+  the check's *form* (allowlisted operations, references real state) and
+  evaluates it honestly. Before a false check is reported CONFIRMED an
+  independent LLM call judges whether the check follows from the cited
+  requirement alone — demands no more than the requirement imposes. A check
+  that overreaches (an extra conjunct that could be false while the requirement
+  still holds, e.g. ``len(obj.effects) > 100`` on correct code) is reported
+  unconfirmed with the judge's reason instead of confirmed. CONFIRMED
+  therefore requires the judge's EXPLICIT approval: a judge that cannot run
+  (endpoint failure), times out, or returns no usable verdict also leaves the
+  finding unconfirmed, with the reason. The judge is itself an LLM, so this
+  REDUCES the residual trust surface rather than eliminating it.
 - Action-order enforcement is by name where the TLA+ action labels correspond
   to public method names. TLC sometimes labels a state with the enclosing
   action (``Next``) or with a spec-local name that has no method counterpart
@@ -1077,6 +1088,118 @@ def _classify_result(
     return "unconfirmed", False, []
 
 
+# --- confirm-judge: an independent check of check fidelity -------------------
+#
+# A confirmed finding rests on a false CHECK, which is only sound when the
+# check faithfully captures the cited requirement. The check is LLM-authored,
+# so before a CONFIRMED is reported an INDEPENDENT LLM call judges whether the
+# check follows from the requirement alone (demands no more than it). This is
+# the gate that closes the "wrong check expression" trust surface (module
+# docstring): a check with an extra conjunct — false while the requirement
+# still holds — is no longer confirmed on its own falsity.
+#
+# CONFIRMED requires the judge's EXPLICIT approval: rejection, failure,
+# timeout or an unusable verdict all leave the finding unconfirmed with the
+# reason. A confirmation that could not be independently judged is not a
+# confirmation.
+
+_JUDGE_SYSTEM_PROMPT = """\
+You are an independent verifier for a bug-finding tool. The tool reproduces a
+violated invariant by running a plan against the original code and evaluating
+one CHECK expression; it reports a finding CONFIRMED when the CHECK is false.
+
+A confirmation is sound only when the CHECK is a faithful formalisation of the
+cited REQUIREMENT: a false CHECK must genuinely mean the requirement was
+violated. If the CHECK demands MORE than the requirement — it adds a condition
+the requirement does not impose — then a false CHECK does not prove the
+requirement was violated, and the finding must NOT be confirmed on that check.
+
+You are given the REQUIREMENT (a natural-language invariant) and the CHECK
+expression (Python) the tool evaluated. Decide whether the CHECK follows from
+the REQUIREMENT alone: does it demand no more than the requirement imposes?
+Judge ONLY the check's faithfulness to the requirement — do not try to decide
+whether the requirement is actually violated in this trace.
+
+Reply with ONLY this JSON object:
+  {"follows": true,  "reason": "<short explanation>"}
+when the CHECK demands no more than the REQUIREMENT (a false CHECK would
+indicate a violated requirement), or
+  {"follows": false, "reason": "<short explanation>"}
+when the CHECK demands more than the REQUIREMENT (a false CHECK would not
+prove a violation).
+"""
+
+
+def _build_judge_user_message(
+    invariant_name: str, invariant_description: str, check: str
+) -> str:
+    return (
+        f"REQUIREMENT ({invariant_name}): {invariant_description}\n\n"
+        f"CHECK: {check}\n\n"
+        "Does the CHECK demand more than the REQUIREMENT? Reply with ONLY the "
+        'JSON object {"follows": true|false, "reason": "..."}.'
+    )
+
+
+def _judge_check_fidelity(
+    client: LLMClient,
+    invariant_name: str,
+    invariant_description: str,
+    check: str,
+) -> tuple[bool, str | None]:
+    """Independent LLM call: does the CHECK follow from the cited REQUIREMENT
+    alone — i.e. demand no more than the requirement imposes?
+
+    Returns ``(follows, reason)``. A finding is confirmed ONLY on the judge's
+    explicit ``follows: true`` approval. Every other outcome — the judge
+    rejects the check, the call fails, times out, or the reply carries no
+    usable verdict — returns ``(False, reason)`` so the caller reports the
+    finding unconfirmed with that reason: a confirmation that could not be
+    independently judged is not a confirmation.
+
+    ``BudgetExceeded`` (the module time limit) is deliberately NOT caught:
+    it is a hard stop that propagates to the pipeline, which reports the run
+    as inconclusive.
+    """
+    messages = [
+        {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": _build_judge_user_message(
+                invariant_name, invariant_description, check
+            ),
+        },
+    ]
+    try:
+        reply = client.chat(messages, temperature=0.0, purpose="confirm-judge")
+    except LLMError as exc:
+        # The judge could not run (endpoint failure, timeout, retries
+        # exhausted): no approval was given -> not confirmed.
+        detail = " ".join(str(exc).split())
+        if len(detail) > 200:
+            detail = detail[:200] + "..."
+        return False, f"the confirm-judge could not run: {detail}"
+    try:
+        payload = extract_json(reply)
+    except LLMError:
+        return False, "the confirm-judge returned an unparseable answer"
+    if not isinstance(payload, dict):
+        return False, "the confirm-judge returned an unparseable answer"
+    follows = payload.get("follows")
+    # A JSON boolean is the norm; tolerate the string forms a model may emit.
+    if follows is True or (
+        isinstance(follows, str) and follows.strip().lower() in {"true", "yes"}
+    ):
+        return True, None
+    if follows is False or (
+        isinstance(follows, str) and follows.strip().lower() in {"false", "no"}
+    ):
+        reason = payload.get("reason")
+        reason = str(reason).strip() if reason is not None else ""
+        return False, reason or "the check demands more than the cited requirement"
+    return False, "the confirm-judge returned no usable verdict"
+
+
 def reproduce(
     client: LLMClient,
     source_path: str | Path,
@@ -1127,6 +1250,23 @@ def reproduce(
         plan, source_path, workdir=workdir, timeout=timeout
     )
     status, confirmed, problems = _classify_result(result, exit_code, output)
+    # A confirmed finding rests on a false check; before reporting it, an
+    # independent LLM call judges whether the check follows from the cited
+    # requirement alone. CONFIRMED requires the judge's EXPLICIT approval:
+    # if the check demands more than the requirement, or the judge call
+    # fails, times out, or returns no usable verdict, the finding is
+    # unconfirmed with the reason (this verdict change is intended).
+    if status == "confirmed":
+        follows, reason = _judge_check_fidelity(
+            client,
+            invariant_name,
+            invariant_description,
+            str(plan.get("check") or ""),
+        )
+        if not follows:
+            status = "unconfirmed"
+            confirmed = False
+            problems = [reason]
     result = result or {}
     return ReproResult(
         plan=plan,
